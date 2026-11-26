@@ -228,6 +228,9 @@ cmd_doctor() {
     if [ -n "$DRAFT_MODEL" ] && ! image_has_dflash; then
       fail "$IMAGE lacks the DFlash capability label (patch 23) — rebuild: ./flash setup $profile"
     fi
+    if [ "$(gpu_build_arch)" = 110a ] && ! image_has_thor_v2; then
+      fail "$IMAGE lacks the Thor sm_110a optimizations (patch 25) — rebuild: ./flash setup $profile"
+    fi
   else info "$IMAGE not built yet — ./flash setup $profile will (a few minutes, plus the pull)"; fi
 
   step "weights ($MODEL in $HF_CACHE)"
@@ -276,7 +279,8 @@ cmd_setup() {
 
   step "1/4 image $IMAGE"
   if have_image && [ "$(image_base)" = "$BASE_EXPECTED" ] \
-     && { [ -z "$DRAFT_MODEL" ] || image_has_dflash; }; then ok "already built (base $BASE_EXPECTED, required capabilities present)"; else
+     && { [ -z "$DRAFT_MODEL" ] || image_has_dflash; } \
+     && { [ "$(gpu_build_arch)" != 110a ] || image_has_thor_v2; }; then ok "already built (base $BASE_EXPECTED, required capabilities present)"; else
     [ -f "$HERE/Dockerfile" ] || die "Dockerfile not found in $HERE"
     local arch flasmem; arch="$(gpu_build_arch)"; flasmem=101376
     [ "$arch" = 110a ] && flasmem=232448   # Thor sm_110: full Blackwell 227 KiB shmem budget
@@ -320,6 +324,9 @@ cmd_serve() {
   have_image || die "$IMAGE is not built — run: ./flash setup $profile"
   if [ -n "$DRAFT_MODEL" ] && ! image_has_dflash; then
     die "$IMAGE lacks DFlash support (patch 23), even if its base is $BASE_EXPECTED — rebuild: ./flash setup $profile"
+  fi
+  if [ "$(gpu_build_arch)" = 110a ] && ! image_has_thor_v2; then
+    die "$IMAGE lacks the Thor sm_110a optimizations (patch 25), even if its base is $BASE_EXPECTED — rebuild: ./flash setup $profile"
   fi
   have_weights || die "weights not downloaded — run: ./flash setup $profile"
   case "$MODE" in hybrid|hybrid-mtp) have_hybrid || die "hybrid checkpoint not prepared — run: ./flash setup $profile"

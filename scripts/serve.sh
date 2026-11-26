@@ -357,16 +357,24 @@ TCGEN05="${TCGEN05:-auto}"
 if [ "$TCGEN05" = auto ]; then
   if [ "$IS_THOR" = 1 ]; then TCGEN05=1; else TCGEN05=0; fi
 fi
-# Thor defaults (validated 2026-10-20): the FLASHINFER_CUTLASS NvFp4 MoE is on
-# (+18% cold prefill, +4% decode, sound numerics — README), with flashinfer's
-# JIT cache persisted under ~/.cache/qwen38-flash-dgx-compile so the ~25-min
-# fused_moe_100 compile happens once, in a side container, never next to a
-# loaded engine (Thor's unified memory OOM-kills that). Override either the
-# usual way: VLLM_THOR_TCGEN05_MOE=0 to fall back to stock VLLM_CUTLASS,
-# COMPILE_CACHE= (empty) for cache-in-container as before, or a custom path.
+# Thor defaults: CuTe-DSL NVFP4 MoE (MOE_CUTEDSL=1, with CUTLASS MOE=1 fallback),
+# FlashInfer CuTe-DSL GDN prefill (GDN=1) and bf16x3 router GEMM (ROUTER=1) are
+# armed on Thor when TCGEN05=auto/1, with flashinfer's JIT/autotune cache persisted
+# under ~/.cache/qwen38-flash-dgx-compile so first-time compiles happen in a side
+# container, never next to a loaded engine (Thor's unified memory OOM-kills that).
+# Override with VLLM_THOR_TCGEN05_MOE_CUTEDSL=0 (use CUTLASS) or =0 on MOE too (VLLM_CUTLASS).
 if [ "$IS_THOR" = 1 ] && [ "$TCGEN05" = 1 ]; then
+  VLLM_THOR_TCGEN05_MOE_CUTEDSL="${VLLM_THOR_TCGEN05_MOE_CUTEDSL:-1}"
   VLLM_THOR_TCGEN05_MOE="${VLLM_THOR_TCGEN05_MOE:-1}"
   COMPILE_CACHE="${COMPILE_CACHE:-$HOME/.cache/qwen38-flash-dgx-compile}"
+fi
+FI_AUTOTUNE="${FI_AUTOTUNE:-auto}"
+if [ "$FI_AUTOTUNE" = auto ]; then
+  if [ "$IS_THOR" = 1 ] && [ -n "${COMPILE_CACHE:-}" ] && [ "${COMPILE_CACHE:0:1}" = "/" ]; then
+    FI_AUTOTUNE=1
+  else
+    FI_AUTOTUNE=0
+  fi
 fi
 # Jetson's nvidia-container-runtime rejects the --gpus all hook path outright
 # ("invoking the NVIDIA Container Runtime Hook directly is not supported");
@@ -377,42 +385,32 @@ if [ -n "${DOCKER_GPU_ARGS+x}" ]; then [ -n "$DOCKER_GPU_ARGS" ] && GPU_ARGS="$D
 elif [ "$IS_THOR" = 1 ]; then GPU_ARGS="--runtime=nvidia"; fi
 THORENV=()
 [ "$TCGEN05" = 1 ] && THORENV=(-e VLLM_THOR_TCGEN05=1)
-for THORPART in ATTN MOE MOE_TRTLLM GDN ROUTER; do
+for THORPART in ATTN MOE MOE_CUTEDSL MOE_TRTLLM GDN ROUTER; do
   THORVAR="VLLM_THOR_TCGEN05_${THORPART}"
   THORVAL="${!THORVAR:-}"
   [ -n "$THORVAL" ] && THORENV+=(-e "${THORVAR}=$THORVAL")
 done
-# FLASHINFER_CUTLASS MoE (MOE=1) JIT-compiles fused_moe_100 (~25 min, several GB).
-# Thor's memory is unified, so that compile next to a loaded engine OOM-kills it —
-# pre-build the module into the COMPILE_CACHE volume *before* the engine starts.
-# Without COMPILE_CACHE there is nowhere durable to put it, so we only guard
-# when the volume is set; otherwise the boot JITs in place (and likely OOMs).
-# The kernel comes from flashinfer itself: newer wheels ship prebuilt cubins for
-# sm_110 (no JIT, no .so on disk), older ones JIT-compile on first call. Either
-# way the first call must not happen inside the engine (Thor's unified memory
-# OOM-kills a compile next to the loaded model), so run the probe once per
-# flashinfer version, in a side container, and stamp the result.
-if [ "${VLLM_THOR_TCGEN05_MOE:-}" = 1 ] && [ "$IS_THOR" = 1 ] \
-   && [ -n "${COMPILE_CACHE:-}" ] && [ "${COMPILE_CACHE:0:1}" = "/" ]; then
+if { [ "${VLLM_THOR_TCGEN05_MOE:-}" = 1 ] || [ "${VLLM_THOR_TCGEN05_MOE_CUTEDSL:-}" = 1 ]; } \
+   && [ "$IS_THOR" = 1 ] && [ -n "${COMPILE_CACHE:-}" ] && [ "${COMPILE_CACHE:0:1}" = "/" ]; then
   FI_CACHE_HOST="${COMPILE_CACHE}/flashinfer"
   mkdir -p "$FI_CACHE_HOST"
   FI_VER="$(docker run --rm --entrypoint python3 "$IMAGE" \
     -c 'import flashinfer; print(flashinfer.__version__)' 2>/dev/null | tail -1)"
   FI_VER="${FI_VER:-unknown}"
-  FI_STAMP="${FI_CACHE_HOST}/fi-cutlass-${FI_VER}-110a.ok"
+  FI_STAMP="${FI_CACHE_HOST}/fi-thor-${FI_VER}-110a-v2.ok"
   if [ ! -f "$FI_STAMP" ]; then
-    echo ">> VLLM_THOR_TCGEN05_MOE=1: checking the flashinfer CUTLASS MoE kernel"
-    echo ">> (one-time per flashinfer version: $FI_VER; JIT-compiles here if the wheel has no sm_110 cubin)..."
+    echo ">> VLLM_THOR_TCGEN05: warming FlashInfer sm_110a MoE + GDN kernels"
+    echo ">> (one-time per flashinfer version: $FI_VER; prevents OOM from in-engine JIT)..."
     if docker run --rm --runtime=nvidia --ipc=host --entrypoint python3 \
          -v "$SERVE_ROOT/bench/probe_fi_cutlass_moe.py:/tmp/probe.py:ro" \
          -v "${FI_CACHE_HOST}:/root/.cache/flashinfer" \
          "$IMAGE" /tmp/probe.py > "${FI_CACHE_HOST}/probe-${FI_VER}.log" 2>&1; then
       : > "$FI_STAMP"
-      echo ">> flashinfer CUTLASS MoE ready (log: ${FI_CACHE_HOST}/probe-${FI_VER}.log)."
+      echo ">> FlashInfer sm_110a MoE + GDN kernels ready (log: ${FI_CACHE_HOST}/probe-${FI_VER}.log)."
     else
-      echo "!! flashinfer CUTLASS MoE probe FAILED — see ${FI_CACHE_HOST}/probe-${FI_VER}.log."
-      echo "!! Continuing; if the engine JIT-compiles this kernel at boot it may OOM."
-      echo "!! Safer: VLLM_THOR_TCGEN05_MOE=0 ./flash serve thor (stock VLLM_CUTLASS)."
+      echo "!! FlashInfer sm_110a probe FAILED — see ${FI_CACHE_HOST}/probe-${FI_VER}.log."
+      echo "!! Continuing; if the engine JIT-compiles at boot it may OOM."
+      echo "!! Safer: VLLM_THOR_TCGEN05_MOE_CUTEDSL=0 VLLM_THOR_TCGEN05_MOE=0 ./flash serve thor"
     fi
   fi
 fi
@@ -509,6 +507,15 @@ if [ -n "${PYTORCH_ALLOC_CONF:-}" ]; then
   ALLOCATOR_ENV=(-e "PYTORCH_ALLOC_CONF=$PYTORCH_ALLOC_CONF")
 fi
 
+FI_AUTOTUNE_ARG=--no-enable-flashinfer-autotune
+if [ "$FI_AUTOTUNE" = 1 ]; then
+  FI_AUTOTUNE_ARG=--enable-flashinfer-autotune
+  if [ "${#CACHE_MNT[@]}" -gt 0 ]; then
+    [ "${COMPILE_CACHE:0:1}" = "/" ] && mkdir -p "$COMPILE_CACHE/flashinfer/autotune_v2"
+    THORENV+=(-e VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/root/.cache/flashinfer/autotune_v2)
+  fi
+fi
+
 docker rm -f "$NAME" >/dev/null 2>&1 || true
 # If docker run itself fails (port already bound, ...) do not leave a Created container behind.
 trap 'rc=$?; [ $rc -ne 0 ] && docker rm -f "$NAME" >/dev/null 2>&1; exit $rc' EXIT
@@ -531,7 +538,7 @@ docker run -d --name "$NAME" --restart unless-stopped \
     --max-model-len "$CTX" --max-num-seqs "$SEQS" --gpu-memory-utilization "$GPU_MEM" \
     $PC_ARG --enable-prompt-tokens-details --enable-chunked-prefill --max-num-batched-tokens "$BATCH_TOKENS" \
     $CC \
-    --no-enable-flashinfer-autotune \
+    "$FI_AUTOTUNE_ARG" \
     --kv-cache-dtype "$KV_DTYPE" ${KV_CACHE_MEM:+--kv-cache-memory-bytes "$KV_CACHE_MEM"} \
     "${SSM_ARGS[@]}" \
     "${OVR_ARGS[@]}" "${LOGARGS[@]}" $EXTRA \
@@ -553,6 +560,6 @@ case "$STATE" in
     ;;
 esac
 
-echo ">> $NAME starting on :$PORT (platform=$PLATFORM, tcgen05=$TCGEN05${VLLM_THOR_TCGEN05_MOE:+, fi_moe=$VLLM_THOR_TCGEN05_MOE}, model '$SERVED_MODEL_NAME', mode=$MODE, ctx $CTX, yarn=$YARN, mtp=$MTP${DRAFT_MODEL:+, draft_model=$DRAFT_MODEL tokens=$DRAFT_TOKENS}, seqs=$SEQS, prefix_cache=$PREFIX_CACHE, det_topk=$DET_TOPK, exact_topk=$EXACT_TOPK, draft_vocab=$DRAFT_VOCAB, madvise=$MADVISE, fast_rows=$FAST_ROWS, effort_alias=$EFFORT_ALIAS_STATE${CPUSET:+, cpuset=$CPUSET}${MAMBA_SSM_DTYPE:+, ssm_dtype=$MAMBA_SSM_DTYPE}${COMPILE_CACHE:+, compile_cache=$COMPILE_CACHE})"
+echo ">> $NAME starting on :$PORT (platform=$PLATFORM, tcgen05=$TCGEN05${VLLM_THOR_TCGEN05_MOE:+, fi_moe=$VLLM_THOR_TCGEN05_MOE}${VLLM_THOR_TCGEN05_MOE_CUTEDSL:+, cutedsl=$VLLM_THOR_TCGEN05_MOE_CUTEDSL}, fi_autotune=$FI_AUTOTUNE, model '$SERVED_MODEL_NAME', mode=$MODE, ctx $CTX, yarn=$YARN, mtp=$MTP${DRAFT_MODEL:+, draft_model=$DRAFT_MODEL tokens=$DRAFT_TOKENS}, seqs=$SEQS, prefix_cache=$PREFIX_CACHE, det_topk=$DET_TOPK, exact_topk=$EXACT_TOPK, draft_vocab=$DRAFT_VOCAB, madvise=$MADVISE, fast_rows=$FAST_ROWS, effort_alias=$EFFORT_ALIAS_STATE${CPUSET:+, cpuset=$CPUSET}${MAMBA_SSM_DTYPE:+, ssm_dtype=$MAMBA_SSM_DTYPE}${COMPILE_CACHE:+, compile_cache=$COMPILE_CACHE})"
 echo ">> first boot loads ~75 GiB of weights (~3-4 min). Follow:  docker logs -f $NAME"
 echo ">> ready when the log says 'Application startup complete'. Then: scripts/smoke-test.sh"

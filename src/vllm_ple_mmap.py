@@ -158,13 +158,13 @@ class MmapPleTable:
         self.pool = ThreadPoolExecutor(max_workers=max(1, int(workers)))
         self.fast_rows = _env_int("VLLM_PLE_MMAP_FAST_ROWS", 512)
 
-    def gather(self, ids: np.ndarray) -> np.ndarray:
+    def gather(self, ids: np.ndarray, *, pre_unique: bool = False) -> np.ndarray:
         """ids: int64 [N] global row ids -> uint8 [N, row_bytes] (a fresh array)."""
         import time as _time
 
         t0 = _time.perf_counter()
         try:
-            return self._gather(ids)
+            return self._gather(ids, pre_unique=pre_unique)
         finally:
             dt = _time.perf_counter() - t0
             n = int(np.asarray(ids).size)
@@ -173,13 +173,32 @@ class MmapPleTable:
             _STATS["bytes"] += n * self.row_bytes
             _prom_add(gather_s=dt, rows=n, bytes=n * self.row_bytes)
 
-    def _gather(self, ids: np.ndarray) -> np.ndarray:
+    def _gather(self, ids: np.ndarray, *, pre_unique: bool = False) -> np.ndarray:
         ids = np.ascontiguousarray(ids, dtype=np.int64).reshape(-1)
         if ids.size == 0:
             return np.empty((0, self.row_bytes), dtype=np.uint8)
         if ids.size <= self.fast_rows:
             # Decode-sized batches: thread-pool dispatch costs more than the
             # reads themselves (~50 tasks for ~65 rows). Gather inline instead.
+            if pre_unique:
+                if ids[0] < 0 or ids[-1] >= self.rows_total:
+                    raise IndexError(
+                        f"PLE row id out of range: [{ids[0]}, {ids[-1]}] "
+                        f"for {self.rows_total} rows"
+                    )
+                shard = ids // self.shard_size
+                local = ids - shard * self.shard_size
+                out = np.empty((ids.size, self.row_bytes), dtype=np.uint8)
+                bounds = np.flatnonzero(np.diff(shard)) + 1
+                starts = np.concatenate(([0], bounds))
+                ends = np.concatenate((bounds, [ids.size]))
+                for s, e in zip(starts.tolist(), ends.tolist()):
+                    si = int(shard[s])
+                    mm = self.mm[si]
+                    if mm is None:
+                        raise IndexError(f"PLE shard {si} missing")
+                    out[s:e] = mm[local[s:e]]
+                return out
             if ids.min() < 0 or ids.max() >= self.rows_total:
                 raise IndexError(
                     f"PLE row id out of range: [{ids.min()}, {ids.max()}] "
@@ -194,7 +213,10 @@ class MmapPleTable:
             return out
         # Dedupe + sort: repeated n-grams are common, and sorted rows improve
         # locality inside a shard.
-        uniq, inverse = np.unique(ids, return_inverse=True)
+        if pre_unique:
+            uniq, inverse = ids, None
+        else:
+            uniq, inverse = np.unique(ids, return_inverse=True)
         if uniq[0] < 0 or uniq[-1] >= self.rows_total:
             raise IndexError(
                 f"PLE row id out of range: [{uniq[0]}, {uniq[-1]}] "
@@ -227,7 +249,7 @@ class MmapPleTable:
         else:
             for _ in self.pool.map(run, tasks):
                 pass
-        return out[inverse]
+        return out if inverse is None else out[inverse]
 
     def prewarm(self) -> None:
         """Stream every shard once so the page cache holds as much as it can."""
@@ -298,7 +320,7 @@ class _MmapNgramEmbedding(nn.Module):
         # reads AND fewer H2D bytes (repeated n-grams are the common case).
         uniq, inverse = np.unique(ids_np, return_inverse=True)
         t2 = _time.perf_counter()
-        rows = table.gather(uniq)  # uint8 [U, row_bytes], fresh & writable
+        rows = table.gather(uniq, pre_unique=True)  # uint8 [U, row_bytes], fresh & writable
         t3 = _time.perf_counter()
         u = rows.shape[0]
         buf = self._pinned_buf(u, table.row_bytes) if ids.device.type == "cuda" else None

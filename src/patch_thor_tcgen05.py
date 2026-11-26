@@ -47,6 +47,13 @@ variable automatically on detected Thor boxes; disable per part with
           kernels (supports_trtllm_attention() is False on a Thor, prefill and
           decode). Arm with VLLM_THOR_TCGEN05_ATTN=1 only on flashinfer builds
           that add them; stock FlashAttention remains the attention path.
+  MOE_CUTEDSL
+          fused_moe/experts/flashinfer_cutedsl_moe.py::_supports_current_device
+          FlashInfer CuTe-DSL NVFP4 MoE (tcgen05 MMA + TMEM). Requires
+          patch_thor_flashinfer.py so FlashInfer's moe_utils and CuTe-DSL
+          kernels accept SM110. DEFAULT ON (verified 1.59-1.87x faster prefill
+          and cos=0.986842 on Thor); disable with VLLM_THOR_TCGEN05_MOE_CUTEDSL=0
+          to fall back to FLASHINFER_CUTLASS.
   MOE     fused_moe/experts/flashinfer_cutlass_moe.py::_supports_current_device
           FLASHINFER_CUTLASS NvFp4 MoE — flashinfer's CUTLASS fused MoE JITs
           from source for the detected arch, and its sm100 module already
@@ -54,38 +61,31 @@ variable automatically on detected Thor boxes; disable per part with
           supported_major_versions=[10, 11]; verified to compile and execute
           on a Thor). Upstream excludes SM110 here citing
           flashinfer-ai/flashinfer#3134 (still excluded in 0.33); this gate
-          re-arms family 110 behind the env check. DEFAULT OFF like the other
-          flashinfer parts.
-          NOTE: the first boot JIT-compiles the module (~25 min, several GB of
-          RAM — on a Thor's unified memory that MUST NOT happen next to a
-          loaded engine); pre-build with bench/probe_fi_cutlass_moe.py into a
-          COMPILE_CACHE volume, which serve.sh wires up, or expect the boot
-          to OOM. Arm with VLLM_THOR_TCGEN05_MOE=1.
+          re-arms family 110 behind the env check. DEFAULT OFF in helper
+          (serve.sh sets =1 as fallback when MOE_CUTEDSL=0).
   MOE_TRTLLM
           fused_moe/experts/trtllm_nvfp4_moe.py::_supports_current_device
           The trtllm-gen NVFP4 fused MoE. DEFAULT OFF and dead on flashinfer
-          0.7.0: the BMM cubin package ships Sm100f/Sm103a/Sm107a SASS only,
+          0.7.x: the BMM cubin package ships Sm100f/Sm103a/Sm107a SASS only,
           and SASS does not cross compute-capability majors, so there is
           nothing to load on a Thor (major 11) — arming this part crashes the
           boot with "No supported CUDA architectures found". It stays wired
           for flashinfer builds that add Sm110a cubins.
   GDN     mamba/gdn/qwen_gdn_linear_attn.py GDN backend selection
-          FlashInfer GDN prefill on sm_110a. DEFAULT OFF: the flashinfer GDN
-          DSL kernel raises "GDN prefill DSL kernel is unavailable" on sm_110
-          (verified on real hardware); Triton/FLA remains the GDN path there —
-          which is what the 227 KiB FLA shared-memory build-arg optimizes.
-          Arm with VLLM_THOR_TCGEN05_GDN=1 on flashinfer builds that add it.
+          FlashInfer GDN prefill on sm_110a (CuTe-DSL kernel via
+          patch_thor_flashinfer.py). DEFAULT ON (verified 4.9-6.4x faster
+          than FLA Triton, cos=0.999986). Disable with VLLM_THOR_TCGEN05_GDN=0.
   ROUTER  fused_moe/router/gate_linear.py::is_blackwell
           bf16x3 cuTe-DSL router GEMM (JIT-compiled, tcgen05 MMA). Verified
           numerically on a Thor (matches an fp32 reference to 0.0 max err) and
-          is the one tcgen05 path armed by default today. First thing to turn
-          off (VLLM_THOR_TCGEN05_ROUTER=0) if a Thor boot fails on a different
+          is armed by default. First thing to turn off
+          (VLLM_THOR_TCGEN05_ROUTER=0) if a Thor boot fails on a different
           flashinfer build.
 
 Usage:
   python3 patch_thor_tcgen05.py <cuda.py> <trtllm_nvfp4_moe.py> \
       <flashinfer_cutlass_moe.py> <qwen_gdn_linear_attn.py> \
-      <gate_linear.py>                                       install
+      <gate_linear.py> <flashinfer_cutedsl_moe.py>           install
   ... off                                                    remove
 """
 import ast
@@ -107,7 +107,7 @@ def _thor_tcgen05(part: str) -> bool:
     import os as _os
     if _os.environ.get("VLLM_THOR_TCGEN05", "") != "1":
         return False
-    default = {"ATTN": "0", "GDN": "0", "MOE": "0", "MOE_TRTLLM": "0"}.get(part, "1")
+    default = {"ATTN": "0", "MOE": "0", "MOE_TRTLLM": "0"}.get(part, "1")
     return _os.environ.get("VLLM_THOR_TCGEN05_" + part, default) == "1"
 # ---- end {marker} ----
 '''
@@ -216,6 +216,27 @@ PATCHES = [
         "        is_blackwell = current_platform.is_device_capability_family(100) or (\n"
         "            _thor_tcgen05(\"ROUTER\")\n"
         "            and current_platform.is_device_capability_family(110)\n"
+        "        )",
+    ),
+    # 5. FLASHINFER_CUTEDSL NVFP4 MoE (tcgen05.mma.kind.block_scale + TMEM).
+    (
+        "flashinfer_cutedsl_moe.py",
+        "from vllm.platforms import current_platform",
+        "        return (\n"
+        "            p.is_cuda()\n"
+        "            and p.is_device_capability_family(100)\n"
+        "            and has_flashinfer_cutedsl_moe_nvfp4()\n"
+        "        )",
+        "        return (\n"
+        "            p.is_cuda()\n"
+        "            and (\n"
+        "                p.is_device_capability_family(100)\n"
+        "                or (\n"
+        "                    _thor_tcgen05(\"MOE_CUTEDSL\")\n"
+        "                    and p.is_device_capability_family(110)\n"
+        "                )\n"
+        "            )\n"
+        "            and has_flashinfer_cutedsl_moe_nvfp4()\n"
         "        )",
     ),
 ]

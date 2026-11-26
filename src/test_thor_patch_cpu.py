@@ -12,14 +12,15 @@ commit 4ba787e). Only the vllm imports around the anchors are stubbed, so the
 patched gates can be exercised on a fake platform. Checks:
 
   1. the patcher runs clean and idempotent over a fake dist-packages tree;
-  2. `off` restores the five files byte-for-byte (the image revert path);
+  2. `off` restores the six files byte-for-byte (the image revert path);
   3. a drifted anchor refuses loudly instead of half-patching;
   4. `_thor_tcgen05()` semantics: master switch, per-part defaults, overrides;
   5. each gate stays inert off family 110, and 0.33's stock behaviour on
      family 90/100/120 is unchanged with the patch installed;
-  6. on family 110 every part defaults to off except ROUTER, arming one part
-     never arms another, and the 0.33 NVFP4 backend ordering still lands on
-     the re-armed FLASHINFER_CUTLASS gate (the CuteDSL experts stay 100-only).
+  6. on family 110 ROUTER/GDN/MOE_CUTEDSL default on, ATTN/MOE/MOE_TRTLLM
+     default off, arming/disabling one part never cross-arms another, and
+     the 0.33 NVFP4 backend ordering lands on FLASHINFER_CUTEDSL by default
+     (with FLASHINFER_CUTLASS available when MOE_CUTEDSL=0 and MOE=1).
 """
 import ast
 import os
@@ -152,15 +153,35 @@ class RouterGemmLinear:
         self.can_use_specialized_kernels = can_use_specialized_kernels
 '''
 
+CUTEDSL_FIXTURE = '''\
+from vllm.platforms import current_platform
+from vllm.utils.flashinfer import (
+    flashinfer_cute_dsl_fused_moe_nvfp4,
+    has_flashinfer_cutedsl_moe_nvfp4,
+)
+
+
+class FlashInferCuteDSLExperts:
+    @staticmethod
+    def _supports_current_device() -> bool:
+        p = current_platform
+        return (
+            p.is_cuda()
+            and p.is_device_capability_family(100)
+            and has_flashinfer_cutedsl_moe_nvfp4()
+        )
+'''
+
 FIXTURES = {
     "cuda.py": CUDA_FIXTURE,
     "trtllm_nvfp4_moe.py": TRTLLM_FIXTURE,
     "flashinfer_cutlass_moe.py": CUTLASS_FIXTURE,
     "qwen_gdn_linear_attn.py": GDN_FIXTURE,
     "gate_linear.py": GATE_LINEAR_FIXTURE,
+    "flashinfer_cutedsl_moe.py": CUTEDSL_FIXTURE,
 }
 ORDER = ["cuda.py", "trtllm_nvfp4_moe.py", "flashinfer_cutlass_moe.py",
-         "qwen_gdn_linear_attn.py", "gate_linear.py"]
+         "qwen_gdn_linear_attn.py", "gate_linear.py", "flashinfer_cutedsl_moe.py"]
 
 failures = []
 
@@ -212,6 +233,8 @@ def fake_modules(family):
     flashinfer = types.ModuleType("vllm.utils.flashinfer")
     flashinfer.has_flashinfer_trtllm_fused_moe = lambda: True
     flashinfer.has_flashinfer_cutlass_fused_moe = lambda: True
+    flashinfer.has_flashinfer_cutedsl_moe_nvfp4 = lambda: True
+    flashinfer.flashinfer_cute_dsl_fused_moe_nvfp4 = lambda *a, **kw: None
     vllm.platforms = platforms
     vllm.logger = logger_mod
     vllm.envs = envs
@@ -287,7 +310,7 @@ def test_install_roundtrip(tmp):
     first = run_patch(root)
     check("patcher exits 0", first.returncode == 0, (first.stdout + first.stderr).strip()[:300])
     installed = {n: open(os.path.join(root, n)).read() for n in ORDER}
-    check("all five files changed", all(installed[n] != orig[n] for n in ORDER),
+    check("all six files changed", all(installed[n] != orig[n] for n in ORDER),
           [n for n in ORDER if installed[n] == orig[n]])
 
     second = run_patch(root)
@@ -322,6 +345,7 @@ def test_shape(installed):
         "flashinfer_cutlass_moe.py": "is_device_capability_family(110)",
         "qwen_gdn_linear_attn.py": "is_device_capability_family(110)",
         "gate_linear.py": "is_device_capability_family(110)",
+        "flashinfer_cutedsl_moe.py": "is_device_capability_family(110)",
     }
     for name, needle in conjunct.items():
         text = installed[name]
@@ -370,18 +394,20 @@ def test_helper(tmp, installed):
             os.environ.update(saved)
 
     check("inert without the master switch",
-          not any(armed(p) for p in ("ATTN", "MOE", "MOE_TRTLLM", "GDN", "ROUTER")))
+          not any(armed(p) for p in ("ATTN", "MOE", "MOE_TRTLLM", "MOE_CUTEDSL", "GDN", "ROUTER")))
     check("inert with the master switch at 0",
-          not any(armed(p, VLLM_THOR_TCGEN05="0") for p in ("MOE", "ROUTER")))
-    check("ROUTER arms by default", armed("ROUTER", VLLM_THOR_TCGEN05="1"))
-    check("ATTN/MOE/MOE_TRTLLM/GDN default off",
+          not any(armed(p, VLLM_THOR_TCGEN05="0") for p in ("MOE", "MOE_CUTEDSL", "GDN", "ROUTER")))
+    check("ROUTER/GDN/MOE_CUTEDSL arm by default",
+          all(armed(p, VLLM_THOR_TCGEN05="1") for p in ("ROUTER", "GDN", "MOE_CUTEDSL")))
+    check("ATTN/MOE/MOE_TRTLLM default off",
           not any(armed(p, VLLM_THOR_TCGEN05="1")
-                  for p in ("ATTN", "MOE", "MOE_TRTLLM", "GDN")))
+                  for p in ("ATTN", "MOE", "MOE_TRTLLM")))
     check("per-part opt-in",
           all(armed(p, VLLM_THOR_TCGEN05="1", **{f"VLLM_THOR_TCGEN05_{p}": "1"})
-              for p in ("ATTN", "MOE", "MOE_TRTLLM", "GDN")))
+              for p in ("ATTN", "MOE", "MOE_TRTLLM")))
     check("per-part opt-out",
-          not armed("ROUTER", VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_ROUTER="0"))
+          all(not armed(p, VLLM_THOR_TCGEN05="1", **{f"VLLM_THOR_TCGEN05_{p}": "0"})
+              for p in ("ROUTER", "GDN", "MOE_CUTEDSL")))
     check("unknown part defaults on", armed("SOMETHING", VLLM_THOR_TCGEN05="1"))
 
 
@@ -393,13 +419,14 @@ def test_gates(tmp, installed):
         with open(os.path.join(root, name), "w") as fh:
             fh.write(text)
     allparts = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_ATTN="1",
-                   VLLM_THOR_TCGEN05_MOE="1", VLLM_THOR_TCGEN05_MOE_TRTLLM="1",
-                   VLLM_THOR_TCGEN05_GDN="1")
+                   VLLM_THOR_TCGEN05_MOE="1", VLLM_THOR_TCGEN05_MOE_CUTEDSL="1",
+                   VLLM_THOR_TCGEN05_MOE_TRTLLM="1", VLLM_THOR_TCGEN05_GDN="1")
     on = env(VLLM_THOR_TCGEN05="1")
 
     for family, label in ((10, "family 100"), (12, "family 120"), (9, "family 90")):
         cuda = load(os.path.join(root, "cuda.py"), family)
         ficut = load(os.path.join(root, "flashinfer_cutlass_moe.py"), family)
+        ficutedsl = load(os.path.join(root, "flashinfer_cutedsl_moe.py"), family)
         trtllm = load(os.path.join(root, "trtllm_nvfp4_moe.py"), family)
         gdn = load(os.path.join(root, "qwen_gdn_linear_attn.py"), family)
         gl = load(os.path.join(root, "gate_linear.py"), family)
@@ -408,6 +435,9 @@ def test_gates(tmp, installed):
         # Stock 0.33 puts FlashInfer first only for major 10 (SM100/SM103).
         check(f"{label}: attention priorities unchanged",
               prio[0] == ("FLASHINFER" if family == 10 else "FLASH_ATTN"), prio)
+        check(f"{label}: flashinfer CuteDSL gate unchanged",
+              call(ficutedsl, "FlashInferCuteDSLExperts._supports_current_device", environ=allparts)
+              == (family == 10))
         check(f"{label}: flashinfer CUTLASS gate unchanged",
               call(ficut, "FlashInferExperts._supports_current_device", environ=allparts)
               == (family in (9, 10, 12)))
@@ -422,9 +452,10 @@ def test_gates(tmp, installed):
               call(gl, "RouterGemmLinear", environ=allparts).is_blackwell
               == (family == 10))
 
-    print("6. family 110: default off, per-part arming, no cross-arming")
+    print("6. family 110: defaults (ROUTER/GDN/MOE_CUTEDSL on), per-part arming, no cross-arming")
     cuda = load(os.path.join(root, "cuda.py"), 11)
     ficut = load(os.path.join(root, "flashinfer_cutlass_moe.py"), 11)
+    ficutedsl = load(os.path.join(root, "flashinfer_cutedsl_moe.py"), 11)
     trtllm = load(os.path.join(root, "trtllm_nvfp4_moe.py"), 11)
     gdn = load(os.path.join(root, "qwen_gdn_linear_attn.py"), 11)
     gl = load(os.path.join(root, "gate_linear.py"), 11)
@@ -433,53 +464,61 @@ def test_gates(tmp, installed):
     check("110, unarmed: FlashAttention-first stays",
           call(cuda, "_get_backend_priorities", cap11)[0] == "FLASH_ATTN")
     check("110, unarmed: no flashinfer MoE/GDN",
-          not call(ficut, "FlashInferExperts._supports_current_device")
+          not call(ficutedsl, "FlashInferCuteDSLExperts._supports_current_device")
+          and not call(ficut, "FlashInferExperts._supports_current_device")
           and not call(trtllm, "TrtLlmNvFp4ExpertsModular._supports_current_device")
           and call(gdn, "_select_gdn_prefill_backend", "auto", 128)[1] == "triton")
     check("110, unarmed: router GEMM is the plain path",
           not call(gl, "RouterGemmLinear").is_blackwell)
 
-    check("110 + ROUTER (default): router GEMM armed",
-          call(gl, "RouterGemmLinear", environ=on).is_blackwell)
-    check("110 + ROUTER: nothing else armed",
+    check("110 + defaults: ROUTER/GDN/MOE_CUTEDSL armed",
+          call(gl, "RouterGemmLinear", environ=on).is_blackwell
+          and call(gdn, "_select_gdn_prefill_backend", "auto", 128, environ=on)[1] == "flashinfer"
+          and call(ficutedsl, "FlashInferCuteDSLExperts._supports_current_device", environ=on))
+    check("110 + defaults: head_k_dim 64 GDN stays triton",
+          call(gdn, "_select_gdn_prefill_backend", "auto", 64, environ=on)[1] == "triton")
+    check("110 + defaults: ATTN/MOE/MOE_TRTLLM stay off",
           call(cuda, "_get_backend_priorities", cap11, environ=on)[0] == "FLASH_ATTN"
           and not call(ficut, "FlashInferExperts._supports_current_device", environ=on)
-          and not call(trtllm, "TrtLlmNvFp4ExpertsModular._supports_current_device", environ=on)
-          and call(gdn, "_select_gdn_prefill_backend", "auto", 128, environ=on)[1]
-          == "triton")
+          and not call(trtllm, "TrtLlmNvFp4ExpertsModular._supports_current_device", environ=on))
 
-    moe_only = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_MOE="1")
-    check("110 + MOE: FLASHINFER_CUTLASS armed, trtllm stays off",
+    defaults_off = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_ROUTER="0",
+                       VLLM_THOR_TCGEN05_GDN="0", VLLM_THOR_TCGEN05_MOE_CUTEDSL="0")
+    check("110 + opt-out: ROUTER/GDN/MOE_CUTEDSL all turn off",
+          not call(gl, "RouterGemmLinear", environ=defaults_off).is_blackwell
+          and call(gdn, "_select_gdn_prefill_backend", "auto", 128, environ=defaults_off)[1] == "triton"
+          and not call(ficutedsl, "FlashInferCuteDSLExperts._supports_current_device", environ=defaults_off))
+
+    moe_only = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_MOE_CUTEDSL="0", VLLM_THOR_TCGEN05_MOE="1")
+    check("110 + MOE fallback: FLASHINFER_CUTLASS armed, CuteDSL/trtllm off",
           call(ficut, "FlashInferExperts._supports_current_device", environ=moe_only)
+          and not call(ficutedsl, "FlashInferCuteDSLExperts._supports_current_device", environ=moe_only)
           and not call(trtllm, "TrtLlmNvFp4ExpertsModular._supports_current_device", environ=moe_only))
-    trtllm_only = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_MOE_TRTLLM="1")
-    check("110 + MOE_TRTLLM: trtllm armed, CUTLASS stays off",
+    trtllm_only = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_MOE_CUTEDSL="0", VLLM_THOR_TCGEN05_MOE_TRTLLM="1")
+    check("110 + MOE_TRTLLM: trtllm armed, CUTLASS/CuteDSL stay off",
           call(trtllm, "TrtLlmNvFp4ExpertsModular._supports_current_device", environ=trtllm_only)
-          and not call(ficut, "FlashInferExperts._supports_current_device", environ=trtllm_only))
+          and not call(ficut, "FlashInferExperts._supports_current_device", environ=trtllm_only)
+          and not call(ficutedsl, "FlashInferCuteDSLExperts._supports_current_device", environ=trtllm_only))
     attn_only = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_ATTN="1")
     check("110 + ATTN: FlashInfer-first priorities",
           call(cuda, "_get_backend_priorities", cap11, environ=attn_only)[0]
           == "FLASHINFER")
-    gdn_only = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_GDN="1")
-    check("110 + GDN: flashinfer GDN prefill",
-          call(gdn, "_select_gdn_prefill_backend", "auto", 128, environ=gdn_only)[1]
-          == "flashinfer")
-    check("110 + GDN: head_k_dim 64 stays triton",
-          call(gdn, "_select_gdn_prefill_backend", "auto", 64, environ=gdn_only)[1]
-          == "triton")
 
 
 def test_033_backend_order(installed):
-    print("7. 0.33 NVFP4 backend order: Thor lands on the re-armed CUTLASS part")
+    print("7. 0.33 NVFP4 backend order: Thor lands on FLASHINFER_CUTEDSL, fallback FLASHINFER_CUTLASS")
     # vllm/model_executor/layers/fused_moe/oracle/nvfp4.py (v0.33.0) consults
-    # each backend's _supports_current_device() in this order. The two CuteDSL
-    # experts are family(100)-only, so the first family-110-capable entry on a
-    # Thor is the flashinfer CUTLASS gate patched here.
-    cutedsl_supports_110 = False  # flashinfer_cutedsl_moe.py, 0.33.0: family(100)
+    # FLASHINFER_TRTLLM -> FLASHINFER_CUTEDSL -> FLASHINFER_CUTEDSL_BATCHED ->
+    # FLASHINFER_CUTLASS -> VLLM_CUTLASS. With MOE_CUTEDSL=1 default on Thor,
+    # Thor lands on FLASHINFER_CUTEDSL; MOE_CUTEDSL=0 + MOE=1 falls back to CUTLASS.
+    ficutedsl = installed["flashinfer_cutedsl_moe.py"]
     ficut = installed["flashinfer_cutlass_moe.py"]
-    check("CuteDSL stays 100-only upstream", cutedsl_supports_110 is False)
-    check("CUTLASS gate is the family-110 re-arm",
-          "is_device_capability_family(110)" in ficut)
+    check("CuteDSL gate is re-armed for family 110",
+          "is_device_capability_family(110)" in ficutedsl
+          and '_thor_tcgen05("MOE_CUTEDSL")' in ficutedsl)
+    check("CUTLASS gate stays available as family-110 fallback",
+          "is_device_capability_family(110)" in ficut
+          and '_thor_tcgen05("MOE")' in ficut)
 
 
 REAL = {
@@ -491,6 +530,8 @@ REAL = {
     "qwen_gdn_linear_attn.py":
         "model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
     "gate_linear.py": "model_executor/layers/fused_moe/router/gate_linear.py",
+    "flashinfer_cutedsl_moe.py":
+        "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_moe.py",
 }
 
 
@@ -500,14 +541,14 @@ def test_real_tree(sources):
     paths = [os.path.join(sources, "vllm", REAL[n]) for n in ORDER]
     missing = [p for p in paths if not os.path.isfile(p)]
     if missing:
-        check("five vLLM modules found", False, missing[0])
+        check("six vLLM modules found", False, missing[0])
         return
     orig = {p: open(p).read() for p in paths}
     first = run_patch(None, paths=paths)
     check("patcher exits 0", first.returncode == 0,
           (first.stdout + first.stderr).strip()[:300])
     installed = {p: open(p).read() for p in paths}
-    check("all five files changed", all(installed[p] != orig[p] for p in paths),
+    check("all six files changed", all(installed[p] != orig[p] for p in paths),
           [os.path.basename(p) for p in paths if installed[p] == orig[p]])
     second = run_patch(None, off=True, paths=paths)
     check("revert exits 0", second.returncode == 0,

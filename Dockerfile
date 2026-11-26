@@ -158,4 +158,19 @@ RUN python3 /tmp/patch_thor_tcgen05.py \
       ${SP}/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutlass_moe.py \
       ${SP}/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py \
       ${SP}/vllm/model_executor/layers/fused_moe/router/gate_linear.py \
+      ${SP}/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_moe.py \
  && rm /tmp/patch_thor_tcgen05.py
+
+# --- 25. Thor sm_110a FlashInfer CuTe-DSL (GDN prefill + NVFP4 MoE), QSA & FP8 MoE tuning ---
+# Extend FlashInfer sm_100 CuTe-DSL GDN prefill and NVFP4 MoE gates to major 11/110
+# alongside QSA sm_110 20-SM tuning and a tuned Triton FP8 MoE config (NVIDIA_Thor).
+# Inert off sm_110/Thor so GB10/DGX Spark (sm_121) stays untouched.
+COPY src/patch_thor_flashinfer.py /tmp/patch_thor_flashinfer.py
+RUN python3 /tmp/patch_thor_flashinfer.py \
+      ${SP}/flashinfer \
+      ${SP}/vllm/models/qwen4_exp/nvidia/ops/qsa.py \
+ && rm /tmp/patch_thor_flashinfer.py
+COPY src/configs/ ${SP}/vllm/model_executor/layers/fused_moe/configs/
+
+# Advertise Thor sm_110a optimizations (patches 24-25) so ./flash setup rebuilds old images.
+LABEL qwen38.thor=2

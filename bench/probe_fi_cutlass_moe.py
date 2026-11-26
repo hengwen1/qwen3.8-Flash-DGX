@@ -136,5 +136,78 @@ print(f"finite={finite} max_abs_err={err:.4f} rel={rel:.4f} cos={cos:.6f}")
 print("out sample:", o[0, :4].tolist())
 print("ref sample:", ref[0, :4].tolist())
 ok = bool(finite) and cos > 0.98
-print("PROBE PASS" if ok else "PROBE FAIL")
-sys.exit(0 if ok else 1)
+print("CUTLASS PROBE PASS" if ok else "CUTLASS PROBE FAIL")
+if not ok:
+    sys.exit(1)
+
+# ---- flashinfer CuTe-DSL NVFP4 MoE (tcgen05 + TMEM) ----
+from flashinfer.fused_moe.cute_dsl.fused_moe import CuteDslMoEWrapper
+from vllm.model_executor.layers.quantization.utils.flashinfer_fp4_moe import (
+    interleave_linear_and_gate,
+    nvfp4_swizzled_scale_to_cutedsl_mma_view,
+)
+
+w13_q_cd = interleave_linear_and_gate(w13_q_r.clone(), group_size=64, dim=1)
+w13_s_cd = interleave_linear_and_gate(w13_s_r.clone(), group_size=64, dim=1)
+w13_s_mma = nvfp4_swizzled_scale_to_cutedsl_mma_view(swizzle_blockscale(w13_s_cd))
+w2_s_mma = nvfp4_swizzled_scale_to_cutedsl_mma_view(w2_s_sw.clone())
+x_q, x_sf = flashinfer.fp4_quantize(
+    x, torch.tensor([1.0], device=dev), is_sf_swizzled_layout=False
+)
+wrapper = CuteDslMoEWrapper(
+    num_experts=E,
+    top_k=TOPK,
+    num_local_experts=E,
+    hidden_size=K,
+    intermediate_size=N,
+    output_dtype=torch.bfloat16,
+    quant_mode="w4a4",
+)
+t0 = time.time()
+out_cd = wrapper.run(
+    x=x_q,
+    x_sf=x_sf.unsqueeze(-1),
+    token_selected_experts=topi,
+    token_final_scales=topw,
+    w1_weight=w13_q_cd,
+    w1_weight_sf=w13_s_mma,
+    w1_alpha=gsc,
+    fc2_input_scale=torch.tensor([1.0], device=dev),
+    w2_weight=w2_q,
+    w2_weight_sf=w2_s_mma,
+    w2_alpha=gsc,
+)
+torch.cuda.synchronize()
+o_cd = out_cd.float()
+cd_finite = torch.isfinite(o_cd).all().item()
+cd_cos = torch.nn.functional.cosine_similarity(o_cd.flatten(), ref.flatten(), dim=0).item()
+cd_ok = bool(cd_finite) and cd_cos > 0.98
+print(f"CuteDSL MoE ok in {time.time()-t0:.1f}s; finite={cd_finite} cos={cd_cos:.6f}")
+if not cd_ok:
+    print("CUTEDSL PROBE FAIL")
+    sys.exit(1)
+
+# ---- flashinfer CuTe-DSL GDN prefill ----
+from flashinfer.gdn_prefill import chunk_gated_delta_rule
+
+t0 = time.time()
+q_g = torch.nn.functional.normalize(
+    torch.randn(128, 4, 128, device=dev, dtype=torch.bfloat16), dim=-1
+)
+k_g = torch.nn.functional.normalize(
+    torch.randn(128, 4, 128, device=dev, dtype=torch.bfloat16), dim=-1
+)
+v_g = torch.randn(128, 8, 128, device=dev, dtype=torch.bfloat16) * 0.1
+g_g = torch.exp(-torch.rand(128, 8, device=dev, dtype=torch.float32) * 0.1)
+b_g = torch.sigmoid(torch.randn(128, 8, device=dev, dtype=torch.float32))
+cu_g = torch.tensor([0, 128], device=dev, dtype=torch.int32)
+gdn_out, gdn_state = chunk_gated_delta_rule(
+    q_g, k_g, v_g, g=g_g, beta=b_g, scale=128 ** -0.5,
+    cu_seqlens=cu_g, output_final_state=True,
+    use_qk_l2norm_in_kernel=False,
+)
+torch.cuda.synchronize()
+gdn_ok = bool(torch.isfinite(gdn_out).all().item() and torch.isfinite(gdn_state).all().item())
+print(f"GDN prefill ok in {time.time()-t0:.1f}s; finite={gdn_ok}")
+print("PROBE PASS" if gdn_ok else "GDN PROBE FAIL")
+sys.exit(0 if gdn_ok else 1)
