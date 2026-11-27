@@ -68,6 +68,7 @@ SP = sys.argv[1] if len(sys.argv) > 1 else "/usr/local/lib/python3.12/dist-packa
 CFG = f"{SP}/vllm/model_executor/models/config.py"
 MDL = f"{SP}/vllm/models/qwen4_exp/nvidia/model.py"
 QSA = f"{SP}/vllm/models/qwen4_exp/common/qsa_cache.py"
+SPEC = f"{SP}/vllm/config/speculative.py"
 
 
 def edit(path, old, new, why):
@@ -314,6 +315,17 @@ edit(
     "qsa_cache ring widening in get_kv_cache_spec",
 )
 
-for path in (CFG, MDL, QSA):
+# --- (d) config/speculative.py: allow draft_lm_head_quantization for dflash/dspark ---
+# DFlash2 shares the target lm_head through eagle/utils.py::share_target_head_and_buffers,
+# which already handles draft_lm_head_quantization; only the method allowlist in
+# SpeculativeConfig.__post_init__ excluded dflash/dspark.
+edit(
+    SPEC,
+    'if self.method not in ("eagle", "eagle3", "mtp") or self.use_gemma4_mtp():',
+    'if self.method not in ("eagle", "eagle3", "mtp", "dflash", "dspark") or self.use_gemma4_mtp():',
+    "speculative.py draft_lm_head_quantization allowlist (dflash, dspark)",
+)
+
+for path in (CFG, MDL, QSA, SPEC):
     ast.parse(open(path).read(), path)
 print("patch_dflash_qwen4exp: all files parse OK")

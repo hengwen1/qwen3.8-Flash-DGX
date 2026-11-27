@@ -81,11 +81,21 @@ variable automatically on detected Thor boxes; disable per part with
           is armed by default. First thing to turn off
           (VLLM_THOR_TCGEN05_ROUTER=0) if a Thor boot fails on a different
           flashinfer build.
+  W4A16   kernels/linear/nvfp4/flashinfer.py & kernels/linear/__init__.py
+          FlashInfer CuTe-DSL BF16 x NVFP4 W4A16 GEMM (Sm100DenseGemmBf16Fp4Kernel,
+          tcgen05 MMA + TMA) for quantized draft lm_head (MTP3 & DFlash2).
+          Requires patch_thor_flashinfer.py (_cute_dsl_uses_sm100_layout).
+          DEFAULT OFF: verified cos=0.995482, 261.6 GB/s vs Marlin 249.4 GB/s
+          on 248320x2560, but cold FlashInfer AutoTuner compilation of W4A16
+          alongside the loaded 75 GiB model + 13 GiB KV + 16k-token logits can
+          exceed Thor's 122 GiB unified memory. Opt in with
+          VLLM_THOR_TCGEN05_W4A16=1 (safest with FI_AUTOTUNE=0).
 
 Usage:
   python3 patch_thor_tcgen05.py <cuda.py> <trtllm_nvfp4_moe.py> \
       <flashinfer_cutlass_moe.py> <qwen_gdn_linear_attn.py> \
-      <gate_linear.py> <flashinfer_cutedsl_moe.py>           install
+      <gate_linear.py> <flashinfer_cutedsl_moe.py> \
+      [<nvfp4_flashinfer.py> <linear_init.py>]               install
   ... off                                                    remove
 """
 import ast
@@ -107,7 +117,7 @@ def _thor_tcgen05(part: str) -> bool:
     import os as _os
     if _os.environ.get("VLLM_THOR_TCGEN05", "") != "1":
         return False
-    default = {"ATTN": "0", "MOE": "0", "MOE_TRTLLM": "0"}.get(part, "1")
+    default = {"ATTN": "0", "MOE": "0", "MOE_TRTLLM": "0", "W4A16": "0"}.get(part, "1")
     return _os.environ.get("VLLM_THOR_TCGEN05_" + part, default) == "1"
 # ---- end {marker} ----
 '''
@@ -238,6 +248,29 @@ PATCHES = [
         "            )\n"
         "            and has_flashinfer_cutedsl_moe_nvfp4()\n"
         "        )",
+    ),
+    # 6a. FlashInfer CuTe-DSL W4A16 BF16xNVFP4 linear kernel (draft lm_head).
+    (
+        "nvfp4_flashinfer.py",
+        "from vllm.platforms import current_platform",
+        "        if compute_capability not in (100, 103) and not (\n"
+        "            compute_capability >= 120 and compute_capability < 130\n"
+        "        ):",
+        "        if (\n"
+        "            compute_capability not in (100, 103)\n"
+        "            and not (_thor_tcgen05(\"W4A16\") and compute_capability == 110)\n"
+        "            and not (compute_capability >= 120 and compute_capability < 130)\n"
+        "        ):",
+    ),
+    # 6b. NVFP4 W4A16 linear oracle: prefer FlashInfer CuTe-DSL over Marlin on Thor.
+    (
+        "linear_init.py",
+        "logger = init_logger(__name__)",
+        "        if compute_capability in (100, 103) and cutedsl_ok:",
+        "        if (\n"
+        "            compute_capability in (100, 103)\n"
+        "            or (_thor_tcgen05(\"W4A16\") and compute_capability == 110)\n"
+        "        ) and cutedsl_ok:",
     ),
 ]
 

@@ -131,4 +131,20 @@ except IndexError:
 
 t.prewarm()
 print("prewarm: OK")
+
+# Async prefetch overlap path (launch_async_gather -> wait_async_gather) under inference_mode
+emb_dev = m._MmapNgramEmbeddingDevice(ROWS, COLS)
+assert emb_dev.supports_prefetch is True
+emb_dev.table = t
+with torch.inference_mode():
+    ids_p = torch.from_numpy(rng.integers(0, ROWS, size=(64, 16), dtype=np.int64))
+    out_p = torch.empty((64, 16 * COLS), dtype=torch.float8_e4m3fn)
+    emb_dev.launch_async_gather(ids_p, out_p)
+    emb_dev.wait_async_gather(out_p)
+assert not emb_dev.has_pending_prefetch()
+assert np.array_equal(
+    out_p.view(torch.uint8).numpy().reshape(-1, COLS),
+    table[ids_p.numpy().reshape(-1)],
+)
+print("async prefetch overlap (inference_mode): OK")
 print("ALL OK")

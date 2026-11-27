@@ -172,6 +172,40 @@ class FlashInferCuteDSLExperts:
         )
 '''
 
+NVFP4_FLASHINFER_FIXTURE = '''\
+from vllm.platforms import current_platform
+from vllm.utils.flashinfer import has_flashinfer_bf16_fp4
+
+
+class FlashInferCuteDslNvFp4W4A16LinearKernel:
+    @classmethod
+    def is_supported(cls, compute_capability=None):
+        if compute_capability is None:
+            compute_capability = current_platform.get_device_capability().to_int()
+        if compute_capability not in (100, 103) and not (
+            compute_capability >= 120 and compute_capability < 130
+        ):
+            return False, "FlashInfer CuTe-DSL W4A16 requires sm_100 or sm_12x"
+        if not has_flashinfer_bf16_fp4():
+            return False, "unavailable"
+        return True, None
+'''
+
+LINEAR_INIT_FIXTURE = '''\
+from vllm.logger import init_logger
+from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
+
+
+def choose_w4a16(compute_capability, cutedsl_ok=True):
+    force_kernel = "Marlin"
+    if True:
+        if compute_capability in (100, 103) and cutedsl_ok:
+            force_kernel = "FlashInferCuteDsl"
+    return force_kernel
+'''
+
 FIXTURES = {
     "cuda.py": CUDA_FIXTURE,
     "trtllm_nvfp4_moe.py": TRTLLM_FIXTURE,
@@ -179,9 +213,12 @@ FIXTURES = {
     "qwen_gdn_linear_attn.py": GDN_FIXTURE,
     "gate_linear.py": GATE_LINEAR_FIXTURE,
     "flashinfer_cutedsl_moe.py": CUTEDSL_FIXTURE,
+    "nvfp4_flashinfer.py": NVFP4_FLASHINFER_FIXTURE,
+    "linear_init.py": LINEAR_INIT_FIXTURE,
 }
 ORDER = ["cuda.py", "trtllm_nvfp4_moe.py", "flashinfer_cutlass_moe.py",
-         "qwen_gdn_linear_attn.py", "gate_linear.py", "flashinfer_cutedsl_moe.py"]
+         "qwen_gdn_linear_attn.py", "gate_linear.py", "flashinfer_cutedsl_moe.py",
+         "nvfp4_flashinfer.py", "linear_init.py"]
 
 failures = []
 
@@ -234,6 +271,7 @@ def fake_modules(family):
     flashinfer.has_flashinfer_trtllm_fused_moe = lambda: True
     flashinfer.has_flashinfer_cutlass_fused_moe = lambda: True
     flashinfer.has_flashinfer_cutedsl_moe_nvfp4 = lambda: True
+    flashinfer.has_flashinfer_bf16_fp4 = lambda: True
     flashinfer.flashinfer_cute_dsl_fused_moe_nvfp4 = lambda *a, **kw: None
     vllm.platforms = platforms
     vllm.logger = logger_mod
@@ -346,6 +384,8 @@ def test_shape(installed):
         "qwen_gdn_linear_attn.py": "is_device_capability_family(110)",
         "gate_linear.py": "is_device_capability_family(110)",
         "flashinfer_cutedsl_moe.py": "is_device_capability_family(110)",
+        "nvfp4_flashinfer.py": "compute_capability == 110",
+        "linear_init.py": "compute_capability == 110",
     }
     for name, needle in conjunct.items():
         text = installed[name]
@@ -504,6 +544,21 @@ def test_gates(tmp, installed):
           call(cuda, "_get_backend_priorities", cap11, environ=attn_only)[0]
           == "FLASHINFER")
 
+    nvfp4_fi = load(os.path.join(root, "nvfp4_flashinfer.py"), 11)
+    lin_init = load(os.path.join(root, "linear_init.py"), 11)
+    check("110, unarmed: W4A16 CuTe-DSL stays off",
+          not call(nvfp4_fi, "FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported", 110)[0]
+          and call(lin_init, "choose_w4a16", 110) == "Marlin")
+    check("110 + defaults: W4A16 CuTe-DSL defaults off (OOM-safe with autotune)",
+          not call(nvfp4_fi, "FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported", 110, environ=on)[0]
+          and call(lin_init, "choose_w4a16", 110, environ=on) == "Marlin")
+    w4_on = env(VLLM_THOR_TCGEN05="1", VLLM_THOR_TCGEN05_W4A16="1")
+    check("110 + W4A16=1: W4A16 CuTe-DSL armed",
+          call(nvfp4_fi, "FlashInferCuteDslNvFp4W4A16LinearKernel.is_supported", 110, environ=w4_on)[0]
+          and call(lin_init, "choose_w4a16", 110, environ=w4_on) == "FlashInferCuteDsl")
+    check("121 (Spark): W4A16 linear oracle unchanged (stays Marlin/Humming)",
+          call(lin_init, "choose_w4a16", 121, environ=w4_on) == "Marlin")
+
 
 def test_033_backend_order(installed):
     print("7. 0.33 NVFP4 backend order: Thor lands on FLASHINFER_CUTEDSL, fallback FLASHINFER_CUTLASS")
@@ -532,6 +587,10 @@ REAL = {
     "gate_linear.py": "model_executor/layers/fused_moe/router/gate_linear.py",
     "flashinfer_cutedsl_moe.py":
         "model_executor/layers/fused_moe/experts/flashinfer_cutedsl_moe.py",
+    "nvfp4_flashinfer.py":
+        "model_executor/kernels/linear/nvfp4/flashinfer.py",
+    "linear_init.py":
+        "model_executor/kernels/linear/__init__.py",
 }
 
 

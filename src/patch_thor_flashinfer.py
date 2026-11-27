@@ -20,12 +20,24 @@ Patched sites:
      Allow major 11 alongside major 10 for tcgen05 block-scaled grouped GEMM.
   5. flashinfer/fused_moe/cute_dsl/blockscaled_contiguous_grouped_gemm_finalize_fusion.py
      Allow major 11 alongside major 10 for tcgen05 block-scaled finalize GEMM.
-  6. vllm/models/qwen4_exp/nvidia/ops/qsa.py
+  6. flashinfer/gemm/gemm_bf16_fp4.py
+     Extend _cute_dsl_uses_sm100_layout to (11, 0) so Sm100DenseGemmBf16Fp4Kernel
+     runs natively on Thor (verified cos=0.995482, 261.6 GB/s on 248320x2560).
+  7. vllm/models/qwen4_exp/nvidia/ops/qsa.py
      Add _is_sm110() and _select_sm110_config() tuned on Thor's 20 SMs.
+  8. vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py
+     Add _SM110_TUNED_SPLITK tuned on Thor's 20 SMs (1.27-1.96x faster across
+     M=5..48) and warm M in {1, 2, 3, 4} so HcDownSiluFma never JITs live.
+  9. vllm/models/qwen4_exp/nvidia/low_latency_gemm.py
+     Add (11, 0): QWEN4_EXP_SM110_GEMM_PLANS for Thor-winning BF16 shapes
+     (248320x2560 target lm_head 1.08-1.17x, 13952x2560 1.51-1.57x,
+     16384x2560 1.30-1.39x, 2560x6144 1.12x).
 
 Usage:
-  python3 patch_thor_flashinfer.py <flashinfer_dir> <qsa.py>
-  python3 patch_thor_flashinfer.py <flashinfer_dir> <qsa.py> off
+  python3 patch_thor_flashinfer.py <flashinfer_dir> <qsa.py> \
+      [<hc_down_silu.py> <low_latency_gemm.py>]
+  python3 patch_thor_flashinfer.py <flashinfer_dir> <qsa.py> \
+      [<hc_down_silu.py> <low_latency_gemm.py>] off
 """
 import ast
 import os
@@ -108,7 +120,108 @@ FLASHINFER_EDITS = [
             ("if major != 10:", "if major not in (10, 11):", 1),
         ],
     ),
+    (
+        "gemm/gemm_bf16_fp4.py",
+        [
+            (
+                "return (major, minor) in ((10, 0), (10, 3), (10, 7))",
+                "return (major, minor) in ((10, 0), (10, 3), (10, 7), (11, 0))",
+                1,
+            ),
+        ],
+    ),
 ]
+
+HC_SPLITK_OLD = """_SM100F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {
+    **{m: (6, 5, 8) for m in range(5, 17)},
+    **{m: (6, 5, 16) for m in range(17, 33)},
+    **{m: (6, 4, 16) for m in range(33, MAX_FUSED_M + 1)},
+}"""
+
+HC_SPLITK_NEW = f"""_SM100F_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {{
+    **{{m: (6, 5, 8) for m in range(5, 17)}},
+    **{{m: (6, 5, 16) for m in range(17, 33)}},
+    **{{m: (6, 4, 16) for m in range(33, MAX_FUSED_M + 1)}},
+}}
+
+# ---- {MARKER} ----
+# Split-K configs tuned on Jetson Thor (sm_110a, 20 SMs) for K=10240, N=324.
+# Eliminates 12.3-wave tail quantization from B200's split_k=6 (1.27-1.96x faster).
+_SM110_TUNED_SPLITK: dict[int, tuple[int, int, int]] = {{
+    **{{m: (2, 4, 16) for m in range(5, 17)}},
+    **{{m: (4, 4, 16) for m in range(17, 29)}},
+    **{{m: (2, 4, 16) for m in range(29, 41)}},
+    **{{m: (1, 5, 16) for m in range(41, MAX_FUSED_M + 1)}},
+}}
+# ---- end {MARKER} ----"""
+
+HC_DISPATCH_OLD = '        return ("mma", *_SM100F_TUNED_SPLITK[m])'
+HC_DISPATCH_NEW = (
+    '        table = (\n'
+    '            _SM110_TUNED_SPLITK\n'
+    '            if current_platform.get_device_capability() == (11, 0)\n'
+    '            else _SM100F_TUNED_SPLITK\n'
+    '        )\n'
+    '        return ("mma", *table[m])'
+)
+
+HC_WARMUP_OLD = "    m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}"
+HC_WARMUP_NEW = (
+    "    m_set = {int(m) for m in m_values if 1 <= m <= MAX_FUSED_M}\n"
+    "    if m_set:\n"
+    "        # Warm all small FMA sizes (including M=3) to prevent live JIT spikes.\n"
+    "        m_set |= {1, 2, 3, 4}"
+)
+
+LLG_PLANS_OLD = """QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
+    tuple[int, int] | None, dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
+] = {
+    (10, 3): QWEN4_EXP_SM103_GEMM_PLANS,
+    (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
+    (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
+    (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
+}"""
+
+LLG_PLANS_NEW = f"""# ---- {MARKER} ----
+# Jetson Thor (sm_110a, 20 SMs) plans: only shapes/M verified faster than cuBLAS.
+QWEN4_EXP_SM110_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {{
+    # GDN and QSA output projections.
+    (2560, 6144): {{
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, vector_width=2, static_k=6144),
+    }},
+    # QSA fused QKV/gate + replicated indexer Q/K projection (1.51-1.57x at M=1..4).
+    (13952, 2560): {{
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+    }},
+    # GDN fused QKVZ projection (1.30-1.39x at M=1..4).
+    (16384, 2560): {{
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4, static_k=2560),
+        2: SkinnyGemmConfig(2, 64, 1, k_unroll=2, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4, static_k=2560),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+    }},
+    # Target BF16 LM head (1.08-1.17x at M=1..4; 264 GB/s at M=4).
+    (248320, 2560): {{
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4, static_k=2560),
+        2: SkinnyGemmConfig(2, 32, 1, k_unroll=2, vector_width=4, static_k=2560),
+        4: SkinnyGemmConfig(4, 64, 1, k_unroll=2, vector_width=4, static_k=2560),
+    }},
+}}
+# ---- end {MARKER} ----
+
+
+QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
+    tuple[int, int] | None, dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
+] = {{
+    (10, 3): QWEN4_EXP_SM103_GEMM_PLANS,
+    (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
+    (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
+    (11, 0): QWEN4_EXP_SM110_GEMM_PLANS,
+    (12, 1): QWEN4_EXP_SM121_GEMM_PLANS,
+}}"""
 
 QSA_ANCHOR_HELPER = """@lru_cache(maxsize=1)
 def _is_sm120() -> bool:
@@ -136,12 +249,12 @@ def apply_edits(source: str, edits: list[tuple[str, str, int]], path: str, off: 
         for old, new, _count in edits:
             out = out.replace(new, old)
         return out, ("REMOVED" if out != source else "not installed")
-    # Check if already installed
-    if all(new in source and old not in source for old, new, _c in edits):
+    # Check if already installed (some replacements wrap old text, so test new in source)
+    if all(new in source for _old, new, _c in edits):
         return source, "already installed"
     out = source
     for old, new, expected in edits:
-        if new in out and old not in out:
+        if new in out:
             continue
         cnt = out.count(old)
         if cnt != expected:
@@ -173,9 +286,12 @@ def main() -> None:
     off = bool(args and args[-1] == "off")
     if off:
         args = args[:-1]
-    if len(args) != 2:
+    if len(args) not in (2, 4):
         raise SystemExit(__doc__)
-    fi_dir, qsa_path = args
+    fi_dir, qsa_path = args[0], args[1]
+    hc_path = args[2] if len(args) == 4 else None
+    llg_path = args[3] if len(args) == 4 else None
+
     for rel, edits in FLASHINFER_EDITS:
         path = os.path.join(fi_dir, rel)
         src = open(path).read()
@@ -191,6 +307,36 @@ def main() -> None:
         open(qsa_path, "w").write(qsa_new)
     ast.parse(qsa_new)
     print(f"  thor-flashinfer qsa.py: {qsa_state}")
+
+    if hc_path is not None:
+        hc_src = open(hc_path).read()
+        hc_new, hc_state = apply_edits(
+            hc_src,
+            [
+                (HC_SPLITK_OLD, HC_SPLITK_NEW, 1),
+                (HC_DISPATCH_OLD, HC_DISPATCH_NEW, 1),
+                (HC_WARMUP_OLD, HC_WARMUP_NEW, 1),
+            ],
+            hc_path,
+            off,
+        )
+        if hc_new != hc_src:
+            open(hc_path, "w").write(hc_new)
+        ast.parse(hc_new)
+        print(f"  thor-flashinfer hc_down_silu.py: {hc_state}")
+
+    if llg_path is not None:
+        llg_src = open(llg_path).read()
+        llg_new, llg_state = apply_edits(
+            llg_src,
+            [(LLG_PLANS_OLD, LLG_PLANS_NEW, 1)],
+            llg_path,
+            off,
+        )
+        if llg_new != llg_src:
+            open(llg_path, "w").write(llg_new)
+        ast.parse(llg_new)
+        print(f"  thor-flashinfer low_latency_gemm.py: {llg_state}")
 
 
 if __name__ == "__main__":

@@ -159,18 +159,23 @@ RUN python3 /tmp/patch_thor_tcgen05.py \
       ${SP}/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py \
       ${SP}/vllm/model_executor/layers/fused_moe/router/gate_linear.py \
       ${SP}/vllm/model_executor/layers/fused_moe/experts/flashinfer_cutedsl_moe.py \
+      ${SP}/vllm/model_executor/kernels/linear/nvfp4/flashinfer.py \
+      ${SP}/vllm/model_executor/kernels/linear/__init__.py \
  && rm /tmp/patch_thor_tcgen05.py
 
-# --- 25. Thor sm_110a FlashInfer CuTe-DSL (GDN prefill + NVFP4 MoE), QSA & FP8 MoE tuning ---
-# Extend FlashInfer sm_100 CuTe-DSL GDN prefill and NVFP4 MoE gates to major 11/110
-# alongside QSA sm_110 20-SM tuning and a tuned Triton FP8 MoE config (NVIDIA_Thor).
+# --- 25. Thor sm_110a FlashInfer CuTe-DSL (GDN, NVFP4 MoE, W4A16), QSA, HC & SkinnyGemm ---
+# Extend FlashInfer sm_100 CuTe-DSL GDN prefill, NVFP4 MoE, and W4A16 BF16xNVFP4 gates
+# to major 11/110 alongside QSA sm_110 20-SM tuning, HcDownSiluMma sm_110 split-K + M=3
+# warmup, low_latency_gemm (11, 0) plans, and a tuned Triton FP8 MoE config (NVIDIA_Thor).
 # Inert off sm_110/Thor so GB10/DGX Spark (sm_121) stays untouched.
 COPY src/patch_thor_flashinfer.py /tmp/patch_thor_flashinfer.py
 RUN python3 /tmp/patch_thor_flashinfer.py \
       ${SP}/flashinfer \
       ${SP}/vllm/models/qwen4_exp/nvidia/ops/qsa.py \
+      ${SP}/vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py \
+      ${SP}/vllm/models/qwen4_exp/nvidia/low_latency_gemm.py \
  && rm /tmp/patch_thor_flashinfer.py
 COPY src/configs/ ${SP}/vllm/model_executor/layers/fused_moe/configs/
 
 # Advertise Thor sm_110a optimizations (patches 24-25) so ./flash setup rebuilds old images.
-LABEL qwen38.thor=2
+LABEL qwen38.thor=3

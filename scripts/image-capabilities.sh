@@ -5,5 +5,5 @@ image_has_dflash() {
 }
 
 image_has_thor_v2() {
-  [ "$(docker image inspect -f '{{index .Config.Labels "qwen38.thor"}}' "$IMAGE" 2>/dev/null)" = 2 ]
+  [ "$(docker image inspect -f '{{index .Config.Labels "qwen38.thor"}}' "$IMAGE" 2>/dev/null)" = 3 ]
 }

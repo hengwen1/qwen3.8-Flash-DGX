@@ -19,26 +19,30 @@ Profiling stock `v0.33` on Thor (`MAXN` power mode: GPU 1575 MHz, CPU 2601 MHz, 
 
 ### Build-time ([`Dockerfile`](../Dockerfile))
 - **`GPU_ARCH=110a` & `FLA_SMEM_DEFAULT=232448`**: `./flash setup` detects `11.0`, builds `_C_det.so` for `sm_110a`, and gives FLA Triton Thor's full 227 KiB shared-memory budget (Spark keeps `121a` / 99 KiB).
-- **Patch 24 ([`src/patch_thor_tcgen05.py`](../src/patch_thor_tcgen05.py))**: Re-wires six vLLM capability gates behind `_thor_tcgen05(part)` (`VLLM_THOR_TCGEN05=1` AND capability family `110`):
+- **Patch 24 ([`src/patch_thor_tcgen05.py`](../src/patch_thor_tcgen05.py))**: Re-wires eight vLLM capability gates behind `_thor_tcgen05(part)` (`VLLM_THOR_TCGEN05=1` AND capability family `110`):
   - `MOE_CUTEDSL` (**default on**): `flashinfer_cutedsl_moe.py::_supports_current_device` (`FLASHINFER_CUTEDSL`, selected ahead of CUTLASS in vLLM's NVFP4 oracle).
   - `GDN` (**default on**): `qwen_gdn_linear_attn.py` (`head_k_dim == 128`, CUDA >= 13 -> `flashinfer` GDN prefill).
   - `ROUTER` (**default on**): `gate_linear.py::is_blackwell` (`bf16x3` CuTe-DSL router GEMM).
+  - `W4A16` (**default off**, opt-in `VLLM_THOR_TCGEN05_W4A16=1`): `kernels/linear/nvfp4/flashinfer.py` & `kernels/linear/__init__.py` (`FlashInferCuteDslNvFp4W4A16LinearKernel` for quantized NVFP4 draft `lm_head`; `261.6 GB/s` vs Marlin `249.4 GB/s` on `248,320 × 2,560`, kept opt-in so cold `AutoTuner` compilation next to 75 GiB weights + 13 GiB KV doesn't OOM; safest with `FI_AUTOTUNE=0`).
   - `MOE` (**default off** in helper; `serve.sh` sets `=1` as fallback when `MOE_CUTEDSL=0`): `flashinfer_cutlass_moe.py::_supports_current_device` (`FLASHINFER_CUTLASS`).
   - `MOE_TRTLLM` (**default off**, dead on FlashInfer `0.7.2.post1`): `trtllm_nvfp4_moe.py` lacks `Sm110a` BMM cubins.
   - `ATTN` (**default off**): `platforms/cuda.py::_get_backend_priorities` (FlashAttention stays default; TRT-LLM attention lacks `sm_110` kernels).
 - **Patch 25 ([`src/patch_thor_flashinfer.py`](../src/patch_thor_flashinfer.py) + `src/configs/`)**:
-  - Extends FlashInfer `gdn_prefill.py`, `jit/moe_utils.py`, `fused_moe/cute_dsl/fused_moe.py`, and both CuTe-DSL grouped-GEMM fusion files to major `11` / `110`.
+  - Extends FlashInfer `gdn_prefill.py`, `jit/moe_utils.py`, `fused_moe/cute_dsl/fused_moe.py`, both CuTe-DSL grouped-GEMM fusion files, and `gemm/gemm_bf16_fp4.py` (`_cute_dsl_uses_sm100_layout`) to major `11` / `110`.
   - Injects `_is_sm110()` and `_select_sm110_config()` into `vllm/models/qwen4_exp/nvidia/ops/qsa.py`.
+  - Injects `_SM110_TUNED_SPLITK` into `vllm/models/qwen4_exp/nvidia/ops/cute_dsl/hc_down_silu.py` (`1.27x–1.96x` faster across `M=5..48` on 20 SMs) and warms `M in {1, 2, 3, 4}` to eliminate live `HcDownSiluFma` JIT pauses.
+  - Registers `(11, 0): QWEN4_EXP_SM110_GEMM_PLANS` in `vllm/models/qwen4_exp/nvidia/low_latency_gemm.py` (`248,320 × 2,560` target BF16 `lm_head` `1.08x–1.17x` / `264 GB/s` at `M=4`; `13,952 × 2,560` `1.51x–1.57x`; `16,384 × 2,560` `1.30x–1.39x`; `2,560 × 6,144` `1.12x`).
   - Installs [`E=512,N=640,device_name=NVIDIA_Thor,dtype=fp8_w8a8,block_shape=[128,128].json`](../src/configs/E=512,N=640,device_name=NVIDIA_Thor,dtype=fp8_w8a8,block_shape=[128,128].json) into vLLM's `fused_moe/configs/`.
-  - Stamps `LABEL qwen38.thor=2`, checked by [`scripts/image-capabilities.sh`](../scripts/image-capabilities.sh) (`image_has_thor_v2`) and [`./flash`](../flash) (`doctor`/`setup`/`serve`) so older `110a` images trigger a clean rebuild.
+  - Stamps `LABEL qwen38.thor=3`, checked by [`scripts/image-capabilities.sh`](../scripts/image-capabilities.sh) (`image_has_thor_v2`) and [`./flash`](../flash) (`doctor`/`setup`/`serve`) so older `110a` images trigger a clean rebuild.
+- **PLE mmap async prefetch overlap ([`src/vllm_ple_mmap.py`](../src/vllm_ple_mmap.py))**: Enables `supports_prefetch=True` (`VLLM_PLE_MMAP_PREFETCH=1` default) so Layer 1's n-gram hashing + 32-thread CPU mmap gather + side-stream H2D overlap with Layer 0 GPU compute (inside breakable piecewise CUDA graphs).
 
 ### Runtime ([`scripts/serve.sh`](../scripts/serve.sh)) & Profiles
-- **Platform auto-detection**: On Thor (`PLATFORM=thor` / compute cap `11.*`), `serve.sh` uses `--runtime=nvidia` (Jetson's runtime rejects `--gpus all`), leaves `CPUSET` empty (all 14 CPU cores), sets `TCGEN05=1`, `VLLM_THOR_TCGEN05_MOE_CUTEDSL=1`, `VLLM_THOR_TCGEN05_MOE=1`, `COMPILE_CACHE=~/.cache/qwen38-flash-dgx-compile`, and `FAST_ROWS=0`.
-- **Safe side-container pre-warm**: Because Thor's 122 GiB memory is unified, compiling JIT kernels next to a loaded ~75 GiB model can OOM. Once per FlashInfer version (`fi-thor-${FI_VER}-110a-v2.ok`), `serve.sh` runs [`bench/probe_fi_cutlass_moe.py`](../bench/probe_fi_cutlass_moe.py) in a side container to build and numerically verify `cutlass_fused_moe` (`cos=0.986762`), `CuteDslMoEWrapper` (`cos=0.986721`), and `chunk_gated_delta_rule` (`finite=True`) directly into `COMPILE_CACHE/flashinfer`.
+- **Platform auto-detection**: On Thor (`PLATFORM=thor` / compute cap `11.*`), `serve.sh` uses `--runtime=nvidia` (Jetson's runtime rejects `--gpus all`), leaves `CPUSET` empty (all 14 CPU cores), sets `TCGEN05=1`, `VLLM_THOR_TCGEN05_MOE_CUTEDSL=1`, `VLLM_THOR_TCGEN05_MOE=1`, `FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS=2` (uses 18 of 20 SMs instead of 12 for cooperative MoE routing while leaving 2 SMs for side-stream PLE H2D overlap), `COMPILE_CACHE=~/.cache/qwen38-flash-dgx-compile`, and `FAST_ROWS=0`.
+- **Safe side-container pre-warm**: Because Thor's 122 GiB memory is unified, compiling JIT kernels next to a loaded ~75 GiB model can OOM. Once per FlashInfer version (`fi-thor-${FI_VER}-110a-v3.ok`), `serve.sh` runs [`bench/probe_fi_cutlass_moe.py`](../bench/probe_fi_cutlass_moe.py) in a side container to build and numerically verify `cutlass_fused_moe`, `CuteDslMoEWrapper`, exact `16Q/48V int64` `chunk_gated_delta_rule`, and CuTe-DSL `W4A16` directly into `COMPILE_CACHE/flashinfer`.
 - **FlashInfer managed autotuner**: `FI_AUTOTUNE=auto` enables `--enable-flashinfer-autotune` and sets `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/root/.cache/flashinfer/autotune_v2` on Thor when `COMPILE_CACHE` is a host directory (first boot profiles 22/22 entries in ~46s and replays them on subsequent boots in ~3s; Spark stays on `--no-enable-flashinfer-autotune`).
 - **Profiles**:
   - [`profiles/thor.env`](../profiles/thor.env): `mtp-fast` parity (`MODE=hybrid`, `YARN=1`, `CTX=500000`, `SEQS=16`, `KV_DTYPE=fp8_e4m3`, `KV_CACHE_MEM=13958643712`, `MAMBA_SSM_DTYPE=bfloat16`, `MTP=3`, `DRAFT_VOCAB=0`, `MTP_DRAFT_QUANT=nvfp4`, `BATCH_TOKENS=16384`, `TCGEN05=1`).
-  - [`profiles/thor-dflash.env`](../profiles/thor-dflash.env): `DFlash2` on Thor (`DRAFT_MODEL=incoai/Qwen3.8-Flash-Next-DFlash2`, `DRAFT_TOKENS=4`, `VLLM_USE_V2_MODEL_RUNNER=1`, `CTX=500000`, `SEQS=8`, `KV_DTYPE=fp8_e4m3`, `KV_CACHE_MEM=22548578304`, `BATCH_TOKENS=16384`, `TCGEN05=1`). Note that DFlash2 carries its own KV cache and with `GDN=1` checkpoint alignment (`block_size=1728`) requires `>=18.15 GiB` KV at 500k context (`24.23 GiB` at 1M), so `thor-dflash.env` pins `CTX=500000` with `21 GiB` KV (`578,125` tokens). First boot of the V2 model runner takes ~460s.
+  - [`profiles/thor-dflash.env`](../profiles/thor-dflash.env): `DFlash2` on Thor (`DRAFT_MODEL=incoai/Qwen3.8-Flash-Next-DFlash2`, `DRAFT_TOKENS=4`, `MTP_DRAFT_QUANT=nvfp4`, `VLLM_USE_V2_MODEL_RUNNER=1`, `CTX=500000`, `SEQS=8`, `KV_DTYPE=fp8_e4m3`, `KV_CACHE_MEM=22548578304`, `BATCH_TOKENS=16384`, `TCGEN05=1`). Note that DFlash2 carries its own KV cache and with `GDN=1` checkpoint alignment (`block_size=1728`) requires `>=18.15 GiB` KV at 500k context (`24.23 GiB` at 1M), so `thor-dflash.env` pins `CTX=500000` with `21 GiB` KV (`578,125` tokens). `MTP_DRAFT_QUANT=nvfp4` quantizes DFlash2's shared `248,320 × 2,560` `lm_head` from `1.27 GiB` BF16 to `358 MB` NVFP4. First boot of the V2 model runner takes ~460s.
 
 ---
 
@@ -46,15 +50,20 @@ Profiling stock `v0.33` on Thor (`MAXN` power mode: GPU 1575 MHz, CPU 2601 MHz, 
 
 ### `thor` (`MTP=3`, `NVFP4` draft head, `FAST_ROWS=0`)
 
-| Benchmark | Thor Before (`thor` / `mtp-fast`) | Thor After (`thor`) | DGX Spark (`mtp-fast`) |
-|---|---|---|---|
-| Solo sampled decode (3-prompt median) | `45.8` / `44.9 tok/s` | **`46.4 tok/s`** | `42.6 tok/s` |
-| 8-concurrent sampled decode | `139.4` / `154.1 tok/s` | **`156.0 tok/s`** | `128.3 tok/s` |
-| Cold prefill 8k (nonce median) | `2,626` / `2,769 tok/s` | **`3,650 tok/s`** | `3,516 tok/s` |
-| Cold prefill 32k (nonce median) | `2,719` / `2,621 tok/s` | **`3,297 tok/s`** | `3,459 tok/s` |
-| Cold prefill 100k (nonce median) | `2,633` / `2,470 tok/s` | **`3,129 tok/s`** | `3,392 tok/s` |
-| `bench/cold_prefill.py` (42.3k tokens) | `2,706 tok/s` | **`3,167 tok/s`** | — |
-| `bench/perf.py` solo greedy (`FAST_ROWS=256`) | `51.1` / `55.2 tok/s` | **`59.4 tok/s`** (peak `274.8` @ 32 streams) | — |
+| Benchmark | Thor Before (`thor` / `mtp-fast`) | Thor `qwen38.thor=2` | Thor `qwen38.thor=3` (P0+P1) | DGX Spark (`mtp-fast`) |
+|---|---|---|---|---|
+| Solo sampled decode (3-prompt median) | `45.8` / `44.9 tok/s` | `46.4 tok/s` | — | `42.6 tok/s` |
+| 8-concurrent sampled decode | `139.4` / `154.1 tok/s` | `156.0 tok/s` | — | `128.3 tok/s` |
+| Cold prefill 8k / 32k / 100k (nonce) | `2,626 / 2,719 / 2,633 tok/s` | `3,650 / 3,297 / 3,129 tok/s` | — | `3,516 / 3,459 / 3,392 tok/s` |
+| `bench/cold_prefill.py` (42.3k tokens) | `2,706 tok/s` | `3,167 tok/s` | **`3,207 tok/s`** | — |
+| `bench/perf.py` solo greedy (`FAST_ROWS=0`) | `51.1` / `55.2 tok/s` | `59.4 tok/s` (`FAST_ROWS=256`) | **`59.1 tok/s`** (peak `60.1`, `FAST_ROWS=0`) | — |
+| `bench/perf.py` 1 / 4 / 8 streams (300 tok) | — | — | **`55.8` / `119.5` / `196.4 tok/s`** (`25.0 tok/s` per stream @ 8) | — |
+
+Key `qwen38.thor=3` kernel & telemetry wins on Thor (`sm_110a`):
+- **PLE mmap Layer-0 prefetch overlap (`supports_prefetch=True`)**: critical-path wait drops to **`0.10 ms/op`** vs `5.35 ms/op` NVMe gather in decode, **`1.49 ms/op`** vs `2.77 ms/op` gather at 4–8 concurrent streams (`>50%` hidden), and **`7.52 ms/op`** vs `1,884 ms/op` gather on 16k prefill (`99.6%` hidden).
+- **`HcDownSiluMma` (`K=10240, N=324`, 96×/pass)**: **`1.84x–1.96x`** faster at `M=5..16` (`22.1–23.8 us -> 11.3–12.6 us`, saving ~1.08 ms/step) and **`1.27x–1.40x`** at `M=24..48`; `M in {1, 2, 3, 4}` warmup eliminates live `HcDownSiluFma` JIT warnings.
+- **`low_latency_gemm.py` `(11, 0)` plans**: target BF16 `lm_head` (`248,320 × 2,560`) **`1.08x–1.17x`** (`5.44 -> 4.82 ms`, **`264 GB/s`** at `M=4`); QSA QKV (`13,952 × 2,560`) **`1.51x–1.57x`**; GDN QKVZ (`16,384 × 2,560`) **`1.30x–1.39x`**; output proj (`2,560 × 6,144`) **`1.12x`** (all `cos=1.000000`).
+- **CuTe-DSL `W4A16` (`248,320 × 2,560`)**: **`261.6 GB/s`** (`1.368 ms`) vs Marlin `249.4 GB/s` (`1.435 ms`, `1.03x–1.06x` across `M=1..16`, `cos=0.995482`); opt-in via `VLLM_THOR_TCGEN05_W4A16=1`.
 
 ### `thor-dflash` (`DFlash2`, `DRAFT_TOKENS=4`)
 
@@ -72,7 +81,7 @@ Profiling stock `v0.33` on Thor (`MAXN` power mode: GPU 1575 MHz, CPU 2601 MHz, 
 ## How to Use
 
 ```bash
-# Build the sm_110a image (enforced by label qwen38.thor=2) and check prerequisites
+# Build the sm_110a image (enforced by label qwen38.thor=3) and check prerequisites
 ./flash setup thor
 ./flash doctor thor
 
@@ -92,6 +101,9 @@ TIMEOUT=1200 ./flash wait
 - `VLLM_THOR_TCGEN05_MOE_CUTEDSL=0 VLLM_THOR_TCGEN05_MOE=0 ./flash serve thor` — fall back to stock `VLLM_CUTLASS` MoE.
 - `VLLM_THOR_TCGEN05_GDN=0 ./flash serve thor` — revert GDN prefill to FLA Triton.
 - `VLLM_THOR_TCGEN05_ROUTER=0 ./flash serve thor` — revert router GEMM to cuBLAS.
+- `VLLM_THOR_TCGEN05_W4A16=1 FI_AUTOTUNE=0 ./flash serve thor` — opt in to CuTe-DSL W4A16 for the NVFP4 draft `lm_head` (instead of Marlin).
+- `DOCKER_EXTRA="-e VLLM_PLE_MMAP_PREFETCH=0" ./flash serve thor` — disable PLE Layer-0 async prefetch overlap.
+- `FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS=8 ./flash serve thor` — restore FlashInfer's default 8-SM cooperative routing reservation.
 - `FI_AUTOTUNE=0 ./flash serve thor` — pass `--no-enable-flashinfer-autotune`.
 - `TCGEN05=0 ./flash serve thor` — disable all Thor `tcgen05` gates cleanly.
 

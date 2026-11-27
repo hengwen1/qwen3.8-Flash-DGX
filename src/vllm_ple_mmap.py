@@ -590,6 +590,12 @@ def _stats_log() -> None:
 
 
 _OP_NAME_IDS = "ple_mmap_lookup_ids"
+_OP_NAME_PREFETCH_START = "ple_mmap_prefetch_start"
+_OP_NAME_PREFETCH_FINALIZE = "ple_mmap_prefetch_finalize"
+
+
+def _prefetch_enabled() -> bool:
+    return os.environ.get("VLLM_PLE_MMAP_PREFETCH", "1").lower() not in ("0", "false", "no")
 
 
 def _lookup_ids_impl(ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str) -> None:
@@ -611,17 +617,58 @@ def _lookup_ids_fake(ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: 
     return
 
 
+def _prefetch_start_impl(ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str) -> None:
+    """Launch async CPU mmap gather + side-stream H2D while the preceding layer runs on GPU."""
+    layer = _REGISTRY[layer_name]
+    layer.ngram_embedding.launch_async_gather(ngram_ids, output)
+
+
+def _prefetch_start_fake(ngram_ids: torch.Tensor, output: torch.Tensor, layer_name: str) -> None:
+    return
+
+
+def _prefetch_finalize_impl(output: torch.Tensor, layer_name: str) -> None:
+    """Wait for the in-flight mmap prefetch and sync the main stream onto its H2D event."""
+    import time as _time
+
+    t0 = _time.perf_counter()
+    layer = _REGISTRY[layer_name]
+    layer.ngram_embedding.wait_async_gather(output)
+    dt = _time.perf_counter() - t0
+    _STATS["calls"] += 1
+    _STATS["op_ms"] += dt * 1e3
+    _prom_add(ops=1, op_s=dt)
+    _stats_log()
+
+
+def _prefetch_finalize_fake(output: torch.Tensor, layer_name: str) -> None:
+    return
+
+
 def _register_op() -> None:
-    if hasattr(torch.ops.vllm, _OP_NAME_IDS):
-        return
     from vllm.utils.torch_utils import direct_register_custom_op
 
-    direct_register_custom_op(
-        op_name=_OP_NAME_IDS,
-        op_func=_lookup_ids_impl,
-        mutates_args=["output"],
-        fake_impl=_lookup_ids_fake,
-    )
+    if not hasattr(torch.ops.vllm, _OP_NAME_IDS):
+        direct_register_custom_op(
+            op_name=_OP_NAME_IDS,
+            op_func=_lookup_ids_impl,
+            mutates_args=["output"],
+            fake_impl=_lookup_ids_fake,
+        )
+    if not hasattr(torch.ops.vllm, _OP_NAME_PREFETCH_START):
+        direct_register_custom_op(
+            op_name=_OP_NAME_PREFETCH_START,
+            op_func=_prefetch_start_impl,
+            mutates_args=["output"],
+            fake_impl=_prefetch_start_fake,
+        )
+    if not hasattr(torch.ops.vllm, _OP_NAME_PREFETCH_FINALIZE):
+        direct_register_custom_op(
+            op_name=_OP_NAME_PREFETCH_FINALIZE,
+            op_func=_prefetch_finalize_impl,
+            mutates_args=["output"],
+            fake_impl=_prefetch_finalize_fake,
+        )
 
 
 def _setup_table(self) -> None:
@@ -692,15 +739,124 @@ class _MmapNgramEmbeddingDevice(_MmapNgramEmbedding):
     """Placeholder the n-gram module talks to: it asks the embedding itself to
     dequantize, log its ``weight`` and answer ``supports_prefetch``."""
 
-    supports_prefetch = False
-
     def __init__(self, num_embeddings: int, embedding_dim: int) -> None:
         super().__init__(num_embeddings, embedding_dim)
         # Only read by the init log line (dtype / device / is_pinned); never used for lookup.
         self.weight = torch.zeros((1, 1), dtype=torch.uint8)
         self.weight_scale: torch.Tensor | None = None
+        self.supports_prefetch = _prefetch_enabled()
+        self._prefetch_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-prefetch")
+        self._prefetch_stream: torch.cuda.Stream | None = None
+        self._prefetch_future = None
+        self._prefetch_done_event: torch.cuda.Event | None = None
+        self._prefetch_target: torch.Tensor | None = None
 
-    def start_prefetch(self, hidden_states: torch.Tensor, ngram_ids: torch.Tensor) -> None:
+    def _get_prefetch_stream(self, device: torch.device) -> torch.cuda.Stream:
+        if self._prefetch_stream is None:
+            self._prefetch_stream = torch.cuda.Stream(device=device)
+        return self._prefetch_stream
+
+    def launch_async_gather(self, ngram_ids: torch.Tensor, output: torch.Tensor) -> None:
+        """Start D2H + dedup + 32-thread mmap gather + side-stream H2D in background.
+
+        Records an event on the main stream right after ``compute_ngram_ids`` so the
+        side stream only waits for the hashing kernel — never for Layer 0 GPU compute.
+        """
+        if self._prefetch_future is not None:
+            # Defensive: drain any unconsumed prefetch before starting a new one.
+            self._prefetch_future.result()
+            self._prefetch_future = None
+            self._prefetch_done_event = None
+        self._prefetch_target = output
+        is_cuda = ngram_ids.device.type == "cuda"
+        ids_event: torch.cuda.Event | None = None
+        stream: torch.cuda.Stream | None = None
+        if is_cuda:
+            ids_event = torch.cuda.Event()
+            ids_event.record(torch.cuda.current_stream(ngram_ids.device))
+            stream = self._get_prefetch_stream(ngram_ids.device)
+            done_event = torch.cuda.Event()
+            self._prefetch_done_event = done_event
+        else:
+            done_event = None
+            self._prefetch_done_event = None
+
+        table = self.table
+
+        def _worker() -> None:
+            import time as _time
+
+            # Worker thread does not inherit the main thread's torch.inference_mode(),
+            # so enter inference_mode explicitly before mutating inference tensor `output`.
+            with torch.inference_mode():
+                if table is None:
+                    if is_cuda and stream is not None and done_event is not None:
+                        with torch.cuda.stream(stream):
+                            output.zero_()
+                            done_event.record(stream)
+                    else:
+                        output.zero_()
+                    return
+
+                wait_s = 0.0
+                if is_cuda and stream is not None and ids_event is not None:
+                    ts = _time.perf_counter()
+                    stream.wait_event(ids_event)
+                    with torch.cuda.stream(stream):
+                        ids_cpu = ngram_ids.detach().to("cpu", non_blocking=False)
+                    wait_s = _time.perf_counter() - ts
+                    ids_np = ids_cpu.numpy().reshape(-1)
+                else:
+                    ids_np = ngram_ids.detach().to("cpu", non_blocking=False).numpy().reshape(-1)
+
+                t1 = _time.perf_counter()
+                uniq, inverse = np.unique(ids_np, return_inverse=True)
+                t2 = _time.perf_counter()
+                rows = table.gather(uniq, pre_unique=True)  # uint8 [U, row_bytes]
+                t3 = _time.perf_counter()
+                u = rows.shape[0]
+                if is_cuda and stream is not None and done_event is not None:
+                    buf = self._pinned_buf(u, table.row_bytes)
+                    with torch.cuda.stream(stream):
+                        if buf is not None:
+                            buf[:u].numpy()[:] = rows
+                            dev = buf[:u].to(output.device, non_blocking=True)
+                        else:
+                            dev = torch.from_numpy(rows).to(output.device)
+                        inv = torch.from_numpy(inverse.reshape(-1)).to(output.device, non_blocking=True)
+                        expanded = dev.view(table.torch_dtype)[inv].reshape(ngram_ids.shape[0], -1)
+                        output.copy_(expanded.to(output.dtype))
+                        done_event.record(stream)
+                else:
+                    dev = torch.from_numpy(rows)
+                    inv = torch.from_numpy(inverse.reshape(-1))
+                    expanded = dev.view(table.torch_dtype)[inv].reshape(ngram_ids.shape[0], -1)
+                    output.copy_(expanded.to(output.dtype))
+                t4 = _time.perf_counter()
+                _STATS["wait_ms"] += wait_s * 1e3
+                _STATS["dedup_ms"] += (t2 - t1) * 1e3
+                _STATS["stage_ms"] += (t4 - t3) * 1e3
+                _prom_add(gpu_wait_s=wait_s, dedup_s=t2 - t1, stage_s=t4 - t3)
+
+        self._prefetch_future = self._prefetch_exec.submit(_worker)
+
+    def wait_async_gather(self, output: torch.Tensor) -> None:
+        """Join the background gather and order the main stream after its H2D."""
+        fut = self._prefetch_future
+        done_event = self._prefetch_done_event
+        self._prefetch_future = None
+        self._prefetch_done_event = None
+        self._prefetch_target = None
+        if fut is not None:
+            fut.result()
+        if done_event is not None and output.device.type == "cuda":
+            torch.cuda.current_stream(output.device).wait_event(done_event)
+
+    def has_pending_prefetch(self) -> bool:
+        return self._prefetch_future is not None
+
+    def start_prefetch(self, ngram_ids: torch.Tensor) -> None:
+        # Used only if called directly outside our patched Qwen4ExpNGramEmbedding.start_prefetch.
         return None
 
     def dequantize(self, embeddings: torch.Tensor, output_dtype: torch.dtype) -> torch.Tensor:
@@ -797,13 +953,60 @@ def _install(cls: type) -> None:
             self._ple_mmap_buf = buf
         return buf[:rows]
 
-    def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
-        ngram_ids = self.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+    def _ids_buffer(self, rows: int, device: torch.device) -> torch.Tensor:
+        buf = getattr(self, "_ple_mmap_ids_buf", None)
+        if buf is None or buf.shape[0] < rows or buf.device != device:
+            cap = max(rows, int(getattr(self, "_ple_mmap_max_tokens", 0) or 0))
+            buf = torch.empty((cap, self.ngram_heads), dtype=torch.long, device=device)
+            self._ple_mmap_ids_buf = buf
+        return buf[:rows]
+
+    def start_prefetch(self, input_ids, query_start_loc, ngram_context) -> None:
+        """Hash n-gram ids and launch the CPU mmap gather while the preceding layer runs."""
+        if not self.ngram_embedding.supports_prefetch:
+            return
+        ids_buf = self._ids_buffer(input_ids.numel(), input_ids.device)
+        ngram_ids = self.compute_ngram_ids(
+            input_ids, query_start_loc, ngram_context, output=ids_buf
+        )
         table = self.ngram_embedding.table
         dtype = table.torch_dtype if table is not None else self.ngram_embedding._zeros_dtype
         output = self._out_buffer(ngram_ids.shape[0], dtype, input_ids.device)
-        op = getattr(torch.ops.vllm, _OP_NAME_IDS)
+        op = getattr(torch.ops.vllm, _OP_NAME_PREFETCH_START)
         prefix = self._ple_mmap_prefix
+        capture = _breakable_capture()
+        if capture is not None:
+            ids_ref, out_ref = _weak_capture_arg(ngram_ids), _weak_capture_arg(output)
+            capture.add_eager(lambda: _eager_prefetch_start(op, ids_ref, out_ref, prefix))
+        else:
+            op(ngram_ids, output, prefix)
+        self._ple_mmap_prefetched_rows = ngram_ids.shape[0]
+
+    def forward(self, hidden_states, input_ids, query_start_loc, ngram_context):
+        table = self.ngram_embedding.table
+        dtype = table.torch_dtype if table is not None else self.ngram_embedding._zeros_dtype
+        prefix = self._ple_mmap_prefix
+        rows = input_ids.shape[0]
+        if self.ngram_embedding.supports_prefetch and (
+            getattr(self, "_ple_mmap_prefetched_rows", None) == rows
+            or self.ngram_embedding.has_pending_prefetch()
+        ):
+            self._ple_mmap_prefetched_rows = None
+            output = self._out_buffer(rows, dtype, input_ids.device)
+            op = getattr(torch.ops.vllm, _OP_NAME_PREFETCH_FINALIZE)
+            capture = _breakable_capture()
+            if capture is not None:
+                out_ref = _weak_capture_arg(output)
+                capture.add_eager(lambda: _eager_prefetch_finalize(op, out_ref, prefix))
+            else:
+                op(output, prefix)
+            if self.use_sequence_parallel:
+                return mod.sp_shard(output)
+            return output
+
+        ngram_ids = self.compute_ngram_ids(input_ids, query_start_loc, ngram_context)
+        output = self._out_buffer(ngram_ids.shape[0], dtype, input_ids.device)
+        op = getattr(torch.ops.vllm, _OP_NAME_IDS)
         capture = _breakable_capture()
         if capture is not None:
             # Inside a breakable capture: end the graph segment, run the gather eagerly,
@@ -823,11 +1026,13 @@ def _install(cls: type) -> None:
     _register_op()
     cls.__init__ = __init__
     cls.load_weights = load_weights
+    cls.start_prefetch = start_prefetch
     cls.forward = forward
+    cls._ids_buffer = _ids_buffer
     cls._out_buffer = _out_buffer
     cls._setup_table = _setup_table
     cls._ple_mmap_patched = True
-    logger.info("PLE mmap patch applied to %s.%s", cls.__module__, cls.__name__)
+    logger.info("PLE mmap patch applied to %s.%s (prefetch=%s)", cls.__module__, cls.__name__, _prefetch_enabled())
 
 
 def _eager_lookup(op, ngram_ids, output, prefix) -> None:
@@ -839,6 +1044,19 @@ def _eager_lookup(op, ngram_ids, output, prefix) -> None:
         output.zero_()
         return
     op(ngram_ids, output, prefix)
+
+
+def _eager_prefetch_start(op, ngram_ids, output, prefix) -> None:
+    if _inside_capture_context():
+        return
+    op(ngram_ids, output, prefix)
+
+
+def _eager_prefetch_finalize(op, output, prefix) -> None:
+    if _inside_capture_context():
+        output.zero_()
+        return
+    op(output, prefix)
 
 
 def _inside_capture_context() -> bool:

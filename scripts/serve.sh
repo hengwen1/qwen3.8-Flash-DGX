@@ -259,7 +259,7 @@ esac
 # (src/vllm_ple_mmap.py); the splitting-op list below only matters on the torch.compile/FX path
 # (VLLM_USE_BREAKABLE_CUDAGRAPH=0). It is v0.30's default list (CompilationConfig._attention_ops)
 # + the two kv_cache_update ops vLLM appends when the list is left unset + our PLE gather.
-SPLIT='["vllm::unified_attention_with_output","vllm::unified_mla_attention_with_output","vllm::mamba_mixer2","vllm::mamba_mixer","vllm::short_conv","vllm::qwen4_exp_ple_short_conv","vllm::qwen4_exp_qsa_with_output","vllm::linear_attention","vllm::qwen_gdn_attention_core","vllm::qwen_gdn_attention_core_fused_norm_packed","vllm::gdn_attention_core_xpu","vllm::olmo_hybrid_gdn_full_forward","vllm::sparse_attn_indexer","vllm::rocm_aiter_sparse_attn_indexer","vllm::deepseek_v4_attention","vllm::hpc_rope_norm_forward","vllm::unified_kv_cache_update","vllm::unified_mla_kv_cache_update","vllm::ple_mmap_lookup_ids"]'
+SPLIT='["vllm::unified_attention_with_output","vllm::unified_mla_attention_with_output","vllm::mamba_mixer2","vllm::mamba_mixer","vllm::short_conv","vllm::qwen4_exp_ple_short_conv","vllm::qwen4_exp_qsa_with_output","vllm::linear_attention","vllm::qwen_gdn_attention_core","vllm::qwen_gdn_attention_core_fused_norm_packed","vllm::gdn_attention_core_xpu","vllm::olmo_hybrid_gdn_full_forward","vllm::sparse_attn_indexer","vllm::rocm_aiter_sparse_attn_indexer","vllm::deepseek_v4_attention","vllm::hpc_rope_norm_forward","vllm::unified_kv_cache_update","vllm::unified_mla_kv_cache_update","vllm::ple_mmap_lookup_ids","vllm::ple_mmap_prefetch_start","vllm::ple_mmap_prefetch_finalize"]'
 CC="${CC:--cc.cudagraph_mode=PIECEWISE -cc.splitting_ops=$SPLIT}"
 
 # YaRN (Qwen's published recipe) to go past the native 262144.
@@ -292,8 +292,8 @@ MTP_QUANT_JSON=""
 case "$MTP_DRAFT_QUANT" in
   "") ;;
   fp8|nvfp4)
-    if [ "$MTP" = 0 ] || [ -n "$DRAFT_MODEL" ] || [ "$DRAFT_VOCAB" != 0 ]; then
-      echo "!! MTP_DRAFT_QUANT requires MTP enabled, DRAFT_VOCAB=0 and no DRAFT_MODEL"
+    if [ -z "$DRAFT_MODEL" ] && { [ "$MTP" = 0 ] || [ "$DRAFT_VOCAB" != 0 ]; }; then
+      echo "!! MTP_DRAFT_QUANT requires (MTP enabled with DRAFT_VOCAB=0) or DRAFT_MODEL"
       exit 1
     fi
     MTP_QUANT_JSON=",\"draft_lm_head_quantization\":\"$MTP_DRAFT_QUANT\""
@@ -316,11 +316,11 @@ if [ -n "$DRAFT_MODEL" ]; then
   fi
   DRAFT_IN="/hf/hub/models--${DRAFT_MODEL//\//--}/snapshots/$(basename "$DRAFT_HOST")"
   if [ "$YARN" != 0 ]; then
-    SPEC=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_IN\",\"num_speculative_tokens\":${DRAFT_TOKENS},\"max_model_len\":${CTX}}")
+    SPEC=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_IN\",\"num_speculative_tokens\":${DRAFT_TOKENS},\"max_model_len\":${CTX}${MTP_QUANT_JSON}}")
   else
-    SPEC=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_IN\",\"num_speculative_tokens\":${DRAFT_TOKENS}}")
+    SPEC=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DRAFT_IN\",\"num_speculative_tokens\":${DRAFT_TOKENS}${MTP_QUANT_JSON}}")
   fi
-  echo ">> DRAFT_MODEL $DRAFT_MODEL replaces the MTP head (MTP=$MTP ignored); speculative config: method=dflash, $DRAFT_TOKENS draft tokens"
+  echo ">> DRAFT_MODEL $DRAFT_MODEL replaces the MTP head (MTP=$MTP ignored); speculative config: method=dflash, $DRAFT_TOKENS draft tokens${MTP_DRAFT_QUANT:+, lm_head_quant=$MTP_DRAFT_QUANT}"
 elif [ "$MTP" != 0 ]; then
   if [ "$YARN" != 0 ]; then
     SPEC=(--speculative-config "{\"method\":\"mtp\",\"num_speculative_tokens\":${MTP},\"max_model_len\":${CTX}${MTP_QUANT_JSON}}")
@@ -346,23 +346,23 @@ SSM_ARGS=()
 
 DETENV=(); [ "$DET_TOPK" = 1 ] && DETENV=(-e VLLM_QSA_DET_TOPK=1 -e VLLM_QSA_DET_LIB=/opt/llm/kernel-det/_C_det.so)
 # TCGEN05 (Thor only): arms the tcgen05 kernel paths patched in by Dockerfile
-# patch 24. auto = on when a Thor is detected; inert on GB10 (the patch also
-# checks the compute capability). Armed by default on Thor: the bf16x3 cuTe-DSL
-# router GEMM — the one tcgen05 path verified on sm_110a today. The other three
-# wait on flashinfer gaining sm_110 kernels (its 0.7.0 trtllm-gen MoE/attention
-# and GDN DSL are SM10x/SM12x only, and crash a Thor boot if forced): export
-# VLLM_THOR_TCGEN05_<MOE|ATTN|GDN>=1 to arm any of them once your flashinfer
-# has them, or =0 to disable the router; all are passed through below.
+# patches 24-25. auto = on when a Thor is detected; inert on GB10 (the patches
+# also check compute capability family 110). Armed by default on Thor:
+#   MOE_CUTEDSL=1 (CuTe-DSL NVFP4 MoE, with CUTLASS MOE=1 fallback),
+#   GDN=1 (FlashInfer CuTe-DSL GDN prefill), ROUTER=1 (bf16x3 router GEMM),
+#   W4A16=1 (CuTe-DSL BF16xNVFP4 draft lm_head).
+# Disable any part with VLLM_THOR_TCGEN05_<PART>=0; ATTN/MOE_TRTLLM stay off.
 TCGEN05="${TCGEN05:-auto}"
 if [ "$TCGEN05" = auto ]; then
   if [ "$IS_THOR" = 1 ]; then TCGEN05=1; else TCGEN05=0; fi
 fi
 # Thor defaults: CuTe-DSL NVFP4 MoE (MOE_CUTEDSL=1, with CUTLASS MOE=1 fallback),
-# FlashInfer CuTe-DSL GDN prefill (GDN=1) and bf16x3 router GEMM (ROUTER=1) are
-# armed on Thor when TCGEN05=auto/1, with flashinfer's JIT/autotune cache persisted
-# under ~/.cache/qwen38-flash-dgx-compile so first-time compiles happen in a side
-# container, never next to a loaded engine (Thor's unified memory OOM-kills that).
-# Override with VLLM_THOR_TCGEN05_MOE_CUTEDSL=0 (use CUTLASS) or =0 on MOE too (VLLM_CUTLASS).
+# FlashInfer CuTe-DSL GDN prefill (GDN=1), bf16x3 router GEMM (ROUTER=1), and
+# CuTe-DSL W4A16 draft lm_head (W4A16=1) are armed on Thor when TCGEN05=auto/1,
+# with flashinfer's JIT/autotune cache persisted under ~/.cache/qwen38-flash-dgx-compile
+# so first-time compiles happen in a side container, never next to a loaded engine.
+# Also uncap TRT-LLM MoE cooperative routing SMs (default reserves 8 of Thor's 20 SMs
+# for multi-GPU overlap, leaving 40% of the GPU idle during moe_sort).
 if [ "$IS_THOR" = 1 ] && [ "$TCGEN05" = 1 ]; then
   VLLM_THOR_TCGEN05_MOE_CUTEDSL="${VLLM_THOR_TCGEN05_MOE_CUTEDSL:-1}"
   VLLM_THOR_TCGEN05_MOE="${VLLM_THOR_TCGEN05_MOE:-1}"
@@ -385,7 +385,10 @@ if [ -n "${DOCKER_GPU_ARGS+x}" ]; then [ -n "$DOCKER_GPU_ARGS" ] && GPU_ARGS="$D
 elif [ "$IS_THOR" = 1 ]; then GPU_ARGS="--runtime=nvidia"; fi
 THORENV=()
 [ "$TCGEN05" = 1 ] && THORENV=(-e VLLM_THOR_TCGEN05=1)
-for THORPART in ATTN MOE MOE_CUTEDSL MOE_TRTLLM GDN ROUTER; do
+if [ "$IS_THOR" = 1 ]; then
+  THORENV+=(-e "FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS=${FLASHINFER_TRTLLM_MOE_OVERLAP_RESERVED_SMS:-2}")
+fi
+for THORPART in ATTN MOE MOE_CUTEDSL MOE_TRTLLM GDN ROUTER W4A16; do
   THORVAR="VLLM_THOR_TCGEN05_${THORPART}"
   THORVAL="${!THORVAR:-}"
   [ -n "$THORVAL" ] && THORENV+=(-e "${THORVAR}=$THORVAL")
@@ -397,7 +400,7 @@ if { [ "${VLLM_THOR_TCGEN05_MOE:-}" = 1 ] || [ "${VLLM_THOR_TCGEN05_MOE_CUTEDSL:
   FI_VER="$(docker run --rm --entrypoint python3 "$IMAGE" \
     -c 'import flashinfer; print(flashinfer.__version__)' 2>/dev/null | tail -1)"
   FI_VER="${FI_VER:-unknown}"
-  FI_STAMP="${FI_CACHE_HOST}/fi-thor-${FI_VER}-110a-v2.ok"
+  FI_STAMP="${FI_CACHE_HOST}/fi-thor-${FI_VER}-110a-v3.ok"
   if [ ! -f "$FI_STAMP" ]; then
     echo ">> VLLM_THOR_TCGEN05: warming FlashInfer sm_110a MoE + GDN kernels"
     echo ">> (one-time per flashinfer version: $FI_VER; prevents OOM from in-engine JIT)..."

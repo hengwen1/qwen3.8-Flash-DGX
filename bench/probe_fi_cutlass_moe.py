@@ -187,27 +187,47 @@ if not cd_ok:
     print("CUTEDSL PROBE FAIL")
     sys.exit(1)
 
-# ---- flashinfer CuTe-DSL GDN prefill ----
+# ---- flashinfer CuTe-DSL GDN prefill (exact Qwen3.8-Flash 16Q/48V int64 layout) ----
 from flashinfer.gdn_prefill import chunk_gated_delta_rule
 
 t0 = time.time()
-q_g = torch.nn.functional.normalize(
-    torch.randn(128, 4, 128, device=dev, dtype=torch.bfloat16), dim=-1
-)
-k_g = torch.nn.functional.normalize(
-    torch.randn(128, 4, 128, device=dev, dtype=torch.bfloat16), dim=-1
-)
-v_g = torch.randn(128, 8, 128, device=dev, dtype=torch.bfloat16) * 0.1
-g_g = torch.exp(-torch.rand(128, 8, device=dev, dtype=torch.float32) * 0.1)
-b_g = torch.sigmoid(torch.randn(128, 8, device=dev, dtype=torch.float32))
-cu_g = torch.tensor([0, 128], device=dev, dtype=torch.int32)
+q_g = torch.randn(128, 16, 128, device=dev, dtype=torch.bfloat16) * 0.1
+k_g = torch.randn(128, 16, 128, device=dev, dtype=torch.bfloat16) * 0.1
+v_g = torch.randn(128, 48, 128, device=dev, dtype=torch.bfloat16) * 0.1
+g_g = torch.exp(-torch.rand(128, 48, device=dev, dtype=torch.float32) * 0.1)
+b_g = torch.sigmoid(torch.randn(128, 48, device=dev, dtype=torch.float32))
+cu_g = torch.tensor([0, 128], device=dev, dtype=torch.int64)
 gdn_out, gdn_state = chunk_gated_delta_rule(
     q_g, k_g, v_g, g=g_g, beta=b_g, scale=128 ** -0.5,
     cu_seqlens=cu_g, output_final_state=True,
-    use_qk_l2norm_in_kernel=False,
+    use_qk_l2norm_in_kernel=True,
 )
 torch.cuda.synchronize()
 gdn_ok = bool(torch.isfinite(gdn_out).all().item() and torch.isfinite(gdn_state).all().item())
-print(f"GDN prefill ok in {time.time()-t0:.1f}s; finite={gdn_ok}")
-print("PROBE PASS" if gdn_ok else "GDN PROBE FAIL")
-sys.exit(0 if gdn_ok else 1)
+print(f"GDN prefill (16Q/48V int64) ok in {time.time()-t0:.1f}s; finite={gdn_ok}")
+if not gdn_ok:
+    print("GDN PROBE FAIL")
+    sys.exit(1)
+
+# ---- flashinfer CuTe-DSL W4A16 BF16xNVFP4 (draft lm_head) ----
+from vllm.utils.flashinfer import flashinfer_prepare_bf16_fp4_weights, flashinfer_mm_bf16_fp4
+
+t0 = time.time()
+w_bf = torch.randn(4096, 2560, device=dev, dtype=torch.bfloat16) * 0.05
+w_gs = ((448.0 * 6.0) / w_bf.abs().max().float()).reshape(1)
+w_q4, w_sf4 = flashinfer.nvfp4_quantize(w_bf, w_gs)
+w_fi, sf_fi, gs_fi = flashinfer_prepare_bf16_fp4_weights(
+    w_q4, w_sf4, (1.0 / w_gs), backend="cute-dsl"
+)
+x_w4 = torch.randn(4, 2560, device=dev, dtype=torch.bfloat16)
+out_w4 = flashinfer_mm_bf16_fp4(x_w4, w_fi, sf_fi, gs_fi)
+ref_w4 = torch.nn.functional.linear(x_w4, w_bf)
+torch.cuda.synchronize()
+w4_finite = bool(torch.isfinite(out_w4).all().item())
+w4_cos = torch.nn.functional.cosine_similarity(
+    out_w4.float().flatten(), ref_w4.float().flatten(), dim=0
+).item()
+w4_ok = w4_finite and w4_cos > 0.99
+print(f"W4A16 CuTe-DSL ok in {time.time()-t0:.1f}s; finite={w4_finite} cos={w4_cos:.6f}")
+print("PROBE PASS" if w4_ok else "W4A16 PROBE FAIL")
+sys.exit(0 if w4_ok else 1)
